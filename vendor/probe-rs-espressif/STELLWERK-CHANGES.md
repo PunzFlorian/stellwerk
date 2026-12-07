@@ -1,0 +1,17 @@
+# Stellwerk changes to probe-rs-espressif
+
+This is probe-rs-espressif 0.32.0 from crates.io (probe-rs git 48f5e4d5), licensed
+MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE). Stellwerk modified it as follows.
+The commit "Vendor probe-rs-espressif 0.32.0 unmodified" holds the original; the
+commit after it holds this change.
+
+- `src/espusbjtag/protocol.rs`: split `ProtocolHandler::new_from_selector` into a
+  device lookup and claim, `find_jtag_interface` (the interface scan, moved out
+  unchanged) and `new_from_claimed` (the setup after the claim, unchanged). Added
+  `ProtocolHandler::new_from_interface`, which takes an already claimed
+  `nusb::Interface` and clears halts on its two bulk endpoints before the setup.
+- `src/espusbjtag/mod.rs`: added `EspUsbJtag::from_interface`.
+
+Why: a probe-rs `Session` owns its probe and releases the USB interface when dropped,
+so a daemon that wants to keep the interface claimed between sessions has to build each
+probe on a clone of an interface it holds.

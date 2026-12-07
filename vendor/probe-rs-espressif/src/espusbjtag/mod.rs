@@ -53,6 +53,21 @@ pub struct EspUsbJtag {
     jtag_state: JtagDriverState,
 }
 
+impl EspUsbJtag {
+    /// Stellwerk addition: a probe on a JTAG interface the caller already claimed. Wrap it
+    /// with `probe_rs::Probe::new`. Pass a clone of `iface` and keep the original: dropping
+    /// the probe (or its session) then leaves the OS claim in place.
+    pub fn from_interface(
+        device: &nusb::Device,
+        iface: nusb::Interface,
+    ) -> Result<Self, DebugProbeError> {
+        Ok(EspUsbJtag {
+            protocol: ProtocolHandler::new_from_interface(device, iface)?,
+            jtag_state: JtagDriverState::default(),
+        })
+    }
+}
+
 impl RawJtagIo for EspUsbJtag {
     fn shift_bit(
         &mut self,

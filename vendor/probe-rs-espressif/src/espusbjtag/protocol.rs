@@ -114,51 +114,7 @@ impl ProtocolHandler {
 
         tracing::debug!("Active config descriptor: {:?}", config);
 
-        let mut found = None;
-        for interface in config.interfaces() {
-            let interface_number = interface.interface_number();
-            tracing::trace!("Interface {interface_number}");
-
-            let Some(descriptor) = interface.alt_settings().next() else {
-                continue;
-            };
-
-            if !(descriptor.class() == USB_DEVICE_CLASS
-                && descriptor.subclass() == USB_DEVICE_SUBCLASS
-                && descriptor.protocol() == USB_DEVICE_PROTOCOL)
-            {
-                tracing::debug!(
-                    "Skipping interface {interface_number} because of wrong class/subclass/protocol"
-                );
-                continue;
-            }
-
-            let mut ep_out = None;
-            let mut ep_in = None;
-            for endpoint in descriptor.endpoints() {
-                let address = endpoint.address();
-                tracing::trace!("Endpoint {address:#04x}");
-                if endpoint.transfer_type() != TransferType::Bulk {
-                    tracing::debug!("Skipping endpoint {address:#04x}");
-                    continue;
-                }
-
-                if endpoint.direction() == Direction::In {
-                    ep_in = Some(address);
-                } else {
-                    ep_out = Some(address);
-                }
-            }
-
-            if let (Some(ep_in), Some(ep_out)) = (ep_in, ep_out) {
-                found = Some((interface_number, ep_in, ep_out));
-                break;
-            }
-        }
-
-        let Some((interface_number, ep_in, ep_out)) = found else {
-            return Err(EspError::InterfaceNotFound.into());
-        };
+        let (interface_number, ep_in, ep_out) = find_jtag_interface(&device_handle)?;
 
         tracing::debug!(
             "Claiming interface {interface_number} with IN EP {ep_in} and OUT EP {ep_out}."
@@ -168,6 +124,47 @@ impl ProtocolHandler {
             .claim_interface(interface_number)
             .wait()
             .map_err(|e| ProbeCreationError::Usb(e.into()))?;
+
+        Self::new_from_claimed(&device_handle, iface, is_bridge, ep_in, ep_out)
+    }
+
+    /// Stellwerk addition: build the handler on an interface the caller already claimed.
+    /// The caller may keep a clone of `iface`; the OS claim then outlives this handler.
+    /// Endpoint halts are cleared first, since a reused interface skips the fresh claim.
+    pub fn new_from_interface(
+        device_handle: &nusb::Device,
+        iface: nusb::Interface,
+    ) -> Result<Self, ProbeCreationError> {
+        let is_bridge = device_handle.device_descriptor().product_id() == USB_PID_BRIDGE;
+        let (interface_number, ep_in, ep_out) = find_jtag_interface(device_handle)?;
+        if iface.interface_number() != interface_number {
+            return Err(ProbeCreationError::Other(
+                "interface is not the ESP USB JTAG interface",
+            ));
+        }
+        let usb = |e: nusb::Error| ProbeCreationError::Usb(e.into());
+        iface
+            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(ep_in)
+            .map_err(usb)?
+            .clear_halt()
+            .wait()
+            .map_err(usb)?;
+        iface
+            .endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(ep_out)
+            .map_err(usb)?
+            .clear_halt()
+            .wait()
+            .map_err(usb)?;
+        Self::new_from_claimed(device_handle, iface, is_bridge, ep_in, ep_out)
+    }
+
+    fn new_from_claimed(
+        device_handle: &nusb::Device,
+        iface: nusb::Interface,
+        is_bridge: bool,
+        ep_in: u8,
+        ep_out: u8,
+    ) -> Result<Self, ProbeCreationError> {
 
         let (caps_type, caps_index) = if is_bridge {
             (BRIDGE_CAPS_DESCRIPTOR_TYPE, BRIDGE_CAPS_DESCRIPTOR_INDEX)
@@ -587,4 +584,51 @@ pub(super) fn list_espjtag_devices() -> Vec<ProbeListItem> {
             vec![]
         }
     }
+}
+
+/// Find the vendor JTAG interface and its bulk IN and OUT endpoints.
+fn find_jtag_interface(device_handle: &nusb::Device) -> Result<(u8, u8, u8), ProbeCreationError> {
+    let config = device_handle.configurations().next().unwrap();
+    let mut found = None;
+    for interface in config.interfaces() {
+        let interface_number = interface.interface_number();
+        tracing::trace!("Interface {interface_number}");
+
+        let Some(descriptor) = interface.alt_settings().next() else {
+            continue;
+        };
+
+        if !(descriptor.class() == USB_DEVICE_CLASS
+            && descriptor.subclass() == USB_DEVICE_SUBCLASS
+            && descriptor.protocol() == USB_DEVICE_PROTOCOL)
+        {
+            tracing::debug!(
+                "Skipping interface {interface_number} because of wrong class/subclass/protocol"
+            );
+            continue;
+        }
+
+        let mut ep_out = None;
+        let mut ep_in = None;
+        for endpoint in descriptor.endpoints() {
+            let address = endpoint.address();
+            tracing::trace!("Endpoint {address:#04x}");
+            if endpoint.transfer_type() != TransferType::Bulk {
+                tracing::debug!("Skipping endpoint {address:#04x}");
+                continue;
+            }
+
+            if endpoint.direction() == Direction::In {
+                ep_in = Some(address);
+            } else {
+                ep_out = Some(address);
+            }
+        }
+
+        if let (Some(ep_in), Some(ep_out)) = (ep_in, ep_out) {
+            found = Some((interface_number, ep_in, ep_out));
+            break;
+        }
+    }
+    found.ok_or_else(|| EspError::InterfaceNotFound.into())
 }
