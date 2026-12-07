@@ -9,7 +9,8 @@ commit after it holds this change.
   device lookup and claim, `find_jtag_interface` (the interface scan, moved out
   unchanged) and `new_from_claimed` (the setup after the claim, unchanged). Added
   `ProtocolHandler::new_from_interface`, which takes an already claimed
-  `nusb::Interface` and clears halts on its two bulk endpoints before the setup.
+  `nusb::Interface` and runs the same setup on it. It does not clear endpoint halts:
+  on macOS `clear_halt` timed out (0xe00002d6) on every second reuse.
 - `src/espusbjtag/mod.rs`: added `EspUsbJtag::from_interface`.
 
 Why: a probe-rs `Session` owns its probe and releases the USB interface when dropped,

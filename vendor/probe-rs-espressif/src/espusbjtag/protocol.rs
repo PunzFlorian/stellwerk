@@ -130,7 +130,7 @@ impl ProtocolHandler {
 
     /// Stellwerk addition: build the handler on an interface the caller already claimed.
     /// The caller may keep a clone of `iface`; the OS claim then outlives this handler.
-    /// Endpoint halts are cleared first, since a reused interface skips the fresh claim.
+    /// No clear_halt: on macOS it timed out on every second reuse of the interface.
     pub fn new_from_interface(
         device_handle: &nusb::Device,
         iface: nusb::Interface,
@@ -142,19 +142,6 @@ impl ProtocolHandler {
                 "interface is not the ESP USB JTAG interface",
             ));
         }
-        let usb = |e: nusb::Error| ProbeCreationError::Usb(e.into());
-        iface
-            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(ep_in)
-            .map_err(usb)?
-            .clear_halt()
-            .wait()
-            .map_err(usb)?;
-        iface
-            .endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(ep_out)
-            .map_err(usb)?
-            .clear_halt()
-            .wait()
-            .map_err(usb)?;
         Self::new_from_claimed(device_handle, iface, is_bridge, ep_in, ep_out)
     }
 
