@@ -1,8 +1,13 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+# Local fork: see vendor/probe-rs-espressif/STELLWERK-CHANGES.md
+[patch.crates-io]
+probe-rs-espressif = { path = "vendor/probe-rs-espressif" }
