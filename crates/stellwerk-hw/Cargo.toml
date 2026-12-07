@@ -8,3 +8,4 @@ publish.workspace = true
 probe-rs = "0.32"
 probe-rs-espressif = "0.32"
 serialport = "4.10"
+nusb = "0.2"

@@ -5,12 +5,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use probe_rs::flashing::{self, BinLoader, BinOptions, DownloadOptions, ImageLoader};
-use probe_rs::probe::list::Lister;
-use probe_rs::probe::{DebugProbeSelector, Probe};
+use nusb::MaybeFuture;
+use probe_rs::probe::Probe;
 use probe_rs::{Permissions, Session};
+use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use probe_rs_espressif::image_format::IdfLoader;
 use serialport::{SerialPort, SerialPortType};
 
@@ -29,14 +30,14 @@ pub struct IdfImage {
     pub app_partition: String,
 }
 
-/// One ESP32 board, held exclusively: the JTAG interface through an opened probe-rs
-/// `Probe`, the CDC port through an exclusive (TIOCEXCL) serial open.
+/// One ESP32 board, held exclusively: the JTAG interface through a nusb claim kept for
+/// the board's whole lifetime, the CDC port through an exclusive (TIOCEXCL) serial open.
 pub struct Esp32Board {
     pub serial: String,
     pub chip: String,
-    selector: DebugProbeSelector,
-    // None only inside `with_session`, between attach and reopen.
-    probe: Option<Probe>,
+    device: nusb::Device,
+    // Each session gets a clone; the OS claim ends only when this one drops too.
+    jtag: nusb::Interface,
     pub cdc: Box<dyn SerialPort>,
     pub cdc_path: String,
 }
@@ -47,17 +48,21 @@ impl Esp32Board {
         static PLUGIN: Once = Once::new();
         PLUGIN.call_once(probe_rs_espressif::register_plugin);
 
-        let info = Lister::new()
-            .list_all()
-            .into_iter()
-            .find(|p| {
-                p.vendor_id == ESPRESSIF_VID
-                    && p.product_id == USB_SERIAL_JTAG_PID
-                    && p.serial_number.as_deref() == Some(serial)
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|d| {
+                d.vendor_id() == ESPRESSIF_VID
+                    && d.product_id() == USB_SERIAL_JTAG_PID
+                    && d.serial_number() == Some(serial)
             })
-            .ok_or_else(|| format!("no ESP USB-JTAG probe with serial {serial}"))?;
-        let selector = DebugProbeSelector::from(&info);
-        let probe = Lister::new().open(selector.clone())?;
+            .ok_or_else(|| format!("no ESP USB-JTAG device with serial {serial}"))?;
+        let jtag_number = info
+            .interfaces()
+            .find(|i| i.class() == 0xff)
+            .ok_or("no vendor (JTAG) interface")?
+            .interface_number();
+        let device = info.open().wait()?;
+        let jtag = device.claim_interface(jtag_number).wait()?;
 
         let cdc_path = serialport::available_ports()?
             .into_iter()
@@ -76,55 +81,27 @@ impl Esp32Board {
         Ok(Self {
             serial: serial.into(),
             chip: chip.into(),
-            selector,
-            probe: Some(probe),
+            device,
+            jtag,
             cdc,
             cdc_path,
         })
     }
 
-    /// Attach, run `f`, drop the session and reopen the probe. Always reopens, also
-    /// when attach or `f` fails. Returns `f`'s result and the reopen report.
-    pub fn with_session<T>(
-        &mut self,
-        f: impl FnOnce(&mut Session) -> Result<T>,
-    ) -> (Result<T>, Reopen) {
-        let probe = self.probe.take().expect("probe held outside with_session");
-        let result = probe
-            .attach(self.chip.as_str(), Permissions::default())
-            .map_err(Error::from)
-            .and_then(|mut session| f(&mut session));
-        // The session (and the probe it owns) is dropped here: the interface is free.
-        let released = Instant::now();
-        let mut failures = 0;
-        let mut last_error = None;
-        let probe = loop {
-            match Lister::new().open(self.selector.clone()) {
-                Ok(p) => break p,
-                Err(e) => {
-                    failures += 1;
-                    last_error = Some(e.to_string());
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        };
-        self.probe = Some(probe);
-        (
-            result,
-            Reopen {
-                gap: released.elapsed(),
-                failures,
-                last_error,
-            },
-        )
+    /// Attach a session on a clone of the held JTAG interface and run `f`. Dropping the
+    /// session drops only the clone, so the board stays claimed.
+    pub fn with_session<T>(&mut self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let esp = EspUsbJtag::from_interface(&self.device, self.jtag.clone())?;
+        let mut session = Probe::new(esp).attach(self.chip.as_str(), Permissions::default())?;
+        f(&mut session)
     }
 
-    pub fn reset(&mut self) -> (Result<()>, Reopen) {
+    pub fn reset(&mut self) -> Result<()> {
         self.with_session(|s| Ok(s.core(0)?.reset()?))
     }
 
     /// Write `image` and reset. Touches only the sectors the image covers.
-    pub fn flash(&mut self, image: &IdfImage, blank_otadata: Option<u64>) -> (Result<()>, Reopen) {
+    pub fn flash(&mut self, image: &IdfImage, blank_otadata: Option<u64>) -> Result<()> {
         self.with_session(|s| {
             if let Some(addr) = blank_otadata {
                 let ff = std::env::temp_dir().join("stellwerk-otadata-ff.bin");
@@ -158,12 +135,4 @@ fn download(s: &mut Session, path: &Path, loader: impl ImageLoader) -> Result<()
     let mut options = DownloadOptions::default();
     options.keep_unwritten_bytes = true;
     Ok(flashing::download_file_with_options(s, path, loader, options)?)
-}
-
-/// What happened between dropping a session and holding the probe again.
-#[derive(Debug)]
-pub struct Reopen {
-    pub gap: Duration,
-    pub failures: u32,
-    pub last_error: Option<String>,
 }

@@ -1469,6 +1469,7 @@ version = "0.1.0"
 name = "stellwerk-hw"
 version = "0.1.0"
 dependencies = [
+ "nusb",
  "probe-rs",
  "probe-rs-espressif",
  "serialport",

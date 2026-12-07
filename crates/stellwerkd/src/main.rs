@@ -7,7 +7,7 @@ use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use stellwerk_hw::{Esp32Board, IdfImage, Reopen};
+use stellwerk_hw::{Esp32Board, IdfImage};
 
 fn main() -> stellwerk_hw::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -35,15 +35,13 @@ fn main() -> stellwerk_hw::Result<()> {
                     app_partition: part.into(),
                 };
                 let blank = (rest == ["blank-otadata"]).then_some(0xd000);
-                let (r, reopen) = board.flash(&image, blank);
-                report("flash", r, &reopen, t);
+                report("flash", board.flash(&image, blank), t);
             }
             ["reset"] | ["reset", _] => {
                 let n: u32 = words.get(1).map_or(Ok(1), |n| n.parse())?;
                 for i in 0..n {
                     let t = Instant::now();
-                    let (r, reopen) = board.reset();
-                    report(&format!("reset {}/{n}", i + 1), r, &reopen, t);
+                    report(&format!("reset {}/{n}", i + 1), board.reset(), t);
                 }
             }
             ["read", secs] => {
@@ -75,13 +73,7 @@ fn main() -> stellwerk_hw::Result<()> {
     Ok(())
 }
 
-fn report(what: &str, r: stellwerk_hw::Result<()>, reopen: &Reopen, t: Instant) {
-    println!(
-        "{what}: {} in {:?}; reopen gap {:?}, {} failed reopens{}",
-        r.map_or_else(|e| format!("ERROR {e}"), |()| "ok".into()),
-        t.elapsed(),
-        reopen.gap,
-        reopen.failures,
-        reopen.last_error.as_deref().map_or(String::new(), |e| format!(" (last: {e})")),
-    );
+fn report(what: &str, r: stellwerk_hw::Result<()>, t: Instant) {
+    let r = r.map_or_else(|e| format!("ERROR {e}"), |()| "ok".into());
+    println!("{what}: {r} in {:?}", t.elapsed());
 }
