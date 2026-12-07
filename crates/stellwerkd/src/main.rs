@@ -74,6 +74,6 @@ fn main() -> stellwerk_hw::Result<()> {
 }
 
 fn report(what: &str, r: stellwerk_hw::Result<()>, t: Instant) {
-    let r = r.map_or_else(|e| format!("ERROR {e}"), |()| "ok".into());
+    let r = r.map_or_else(|e| format!("ERROR {e:?}"), |()| "ok".into());
     println!("{what}: {r} in {:?}", t.elapsed());
 }
