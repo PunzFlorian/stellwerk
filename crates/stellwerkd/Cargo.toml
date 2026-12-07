@@ -3,3 +3,6 @@ name = "stellwerkd"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+stellwerk-hw = { path = "../stellwerk-hw" }

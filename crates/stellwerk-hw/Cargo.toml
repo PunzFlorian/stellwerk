@@ -3,3 +3,8 @@ name = "stellwerk-hw"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+probe-rs = "0.32"
+probe-rs-espressif = "0.32"
+serialport = "4.10"
