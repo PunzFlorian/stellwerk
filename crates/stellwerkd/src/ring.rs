@@ -12,6 +12,8 @@ pub struct Ring {
     start: u64,
     /// Whether the bytes in `buf` were written under a live private lease.
     pub private: bool,
+    /// Counts clears, so a writer can tell that a lease changed during its read.
+    pub epoch: u64,
     /// Publishes the end offset, and changes on every append and clear.
     pub end_tx: watch::Sender<u64>,
 }
@@ -22,6 +24,7 @@ impl Default for Ring {
             buf: VecDeque::new(),
             start: 0,
             private: false,
+            epoch: 0,
             end_tx: watch::Sender::new(0),
         }
     }
@@ -43,6 +46,7 @@ impl Ring {
     pub fn clear(&mut self) {
         self.start = self.end();
         self.buf.clear();
+        self.epoch += 1;
         self.end_tx.send_modify(|_| {});
     }
 

@@ -451,10 +451,10 @@ fn board_thread(
             Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
-        let private_before = {
+        let epoch = {
             let mut st = shared.lock();
             let now = Instant::now();
-            st.ring(id, now).private
+            st.ring(id, now).epoch
         };
         match board.read(&mut buf) {
             Ok(0) => break "serial port closed".into(),
@@ -462,8 +462,9 @@ fn board_thread(
                 let mut st = shared.lock();
                 let now = Instant::now();
                 let ring = st.ring(id, now);
-                // Read under a private lease that ended meanwhile: not for anyone else.
-                if !(private_before && !ring.private) {
+                // A private lease started or ended during the read: these bytes may
+                // belong to the previous lease, so nobody gets them.
+                if ring.epoch == epoch {
                     ring.push(&buf[..n]);
                 }
             }
