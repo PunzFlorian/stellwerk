@@ -2,11 +2,16 @@
 //!
 //! Every call takes `now`, so the caller owns time and tests are deterministic. Expiry is
 //! evaluated lazily: a lease is live while `now < expires_at` and is treated as absent
-//! everywhere once that no longer holds. No sweeper is needed.
+//! everywhere once that no longer holds. No sweeper is needed. Read `now` while holding
+//! the lock around the `Registry`, so calls see time in order.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
+
+/// Longest TTL a claim or renew may ask for. Active clients renew well within it; a
+/// dead one frees the board within this time at most.
+pub const MAX_TTL: Duration = Duration::from_secs(600);
 
 /// A lease's secret. 128 random bits supplied by the caller (the daemon reads them from
 /// the OS), fresh per lease, so a token from an earlier lease never matches a later one.
@@ -65,8 +70,8 @@ pub enum LeaseError {
     NotHeld,
     /// The board is unknown or unplugged right now.
     Absent,
-    /// `now + ttl` does not fit in an `Instant`.
-    TtlTooLong,
+    /// The TTL is zero or longer than [`MAX_TTL`].
+    InvalidTtl,
 }
 
 impl fmt::Display for LeaseError {
@@ -81,7 +86,7 @@ impl fmt::Display for LeaseError {
             ),
             LeaseError::NotHeld => f.write_str("no live lease for this token"),
             LeaseError::Absent => f.write_str("board not present"),
-            LeaseError::TtlTooLong => f.write_str("ttl too long"),
+            LeaseError::InvalidTtl => write!(f, "ttl must be between 1s and {}s", MAX_TTL.as_secs()),
         }
     }
 }
@@ -180,7 +185,7 @@ impl Registry {
         if let Some(l) = slot.live(now) {
             return Err(LeaseError::Busy(l.info(now)));
         }
-        let expires_at = now.checked_add(ttl).ok_or(LeaseError::TtlTooLong)?;
+        let expires_at = expiry(ttl, now)?;
         let token = Token(secret);
         slot.lease = Some(Lease {
             token: token.clone(),
@@ -192,7 +197,8 @@ impl Registry {
         Ok(token)
     }
 
-    /// Extend the lease to `now + ttl`. Works while the board is unplugged.
+    /// Set the lease to expire at `now + ttl`; this can also shorten it. Works while the
+    /// board is unplugged.
     pub fn renew(
         &mut self,
         id: &str,
@@ -200,7 +206,7 @@ impl Registry {
         ttl: Duration,
         now: Instant,
     ) -> Result<(), LeaseError> {
-        let expires_at = now.checked_add(ttl).ok_or(LeaseError::TtlTooLong)?;
+        let expires_at = expiry(ttl, now)?;
         self.held_mut(id, token, now)?.expires_at = expires_at;
         Ok(())
     }
@@ -233,6 +239,9 @@ impl Registry {
         now: Instant,
     ) -> Result<(), LeaseError> {
         let slot = self.slots.get(id).ok_or(LeaseError::Absent)?;
+        if !slot.present {
+            return Err(LeaseError::Absent);
+        }
         match slot.live(now) {
             Some(l) if l.read == ReadPolicy::Private && Some(&l.token) != token => {
                 Err(LeaseError::Busy(l.info(now)))
@@ -241,15 +250,22 @@ impl Registry {
         }
     }
 
-    /// The live lease matching `token`, for renew and release.
+    /// The live lease matching `token`, for renew and release. Anything else is
+    /// `NotHeld`: the caller's lease is gone, whoever holds the board now.
     fn held_mut(&mut self, id: &str, token: &Token, now: Instant) -> Result<&mut Lease, LeaseError> {
         let slot = self.slots.get_mut(id).ok_or(LeaseError::NotHeld)?;
         match slot.lease.as_mut().filter(|l| now < l.expires_at) {
             Some(l) if &l.token == token => Ok(l),
-            Some(l) => Err(LeaseError::Busy(l.info(now))),
-            None => Err(LeaseError::NotHeld),
+            _ => Err(LeaseError::NotHeld),
         }
     }
+}
+
+fn expiry(ttl: Duration, now: Instant) -> Result<Instant, LeaseError> {
+    if ttl.is_zero() || ttl > MAX_TTL {
+        return Err(LeaseError::InvalidTtl);
+    }
+    now.checked_add(ttl).ok_or(LeaseError::InvalidTtl)
 }
 
 #[cfg(test)]
@@ -391,13 +407,37 @@ mod tests {
     }
 
     #[test]
-    fn ttl_overflow_rejected() {
+    fn invalid_ttl_rejected() {
         let (mut r, t0) = reg();
-        let err = r
-            .claim(B, "a".into(), "x".into(), ReadPolicy::Public, Duration::MAX, [1; 16], t0)
-            .unwrap_err();
-        assert_eq!(err, LeaseError::TtlTooLong);
+        for ttl in [Duration::ZERO, MAX_TTL + secs(1), Duration::MAX] {
+            let err = r
+                .claim(B, "a".into(), "x".into(), ReadPolicy::Public, ttl, [1; 16], t0)
+                .unwrap_err();
+            assert_eq!(err, LeaseError::InvalidTtl);
+        }
         assert_eq!(r.check(B, None, t0), Err(LeaseError::NotHeld));
+
+        let tok = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
+        assert_eq!(r.renew(B, &tok, Duration::ZERO, t0), Err(LeaseError::InvalidTtl));
+        assert_eq!(r.renew(B, &tok, MAX_TTL + secs(1), t0), Err(LeaseError::InvalidTtl));
+        assert_eq!(r.check(B, Some(&tok), t0 + secs(599)), Ok(()));
+    }
+
+    #[test]
+    fn stale_token_renew_release_not_held() {
+        let (mut r, t0) = reg();
+        let old = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
+        r.release(B, &old, t0).unwrap();
+        claim(&mut r, "b", ReadPolicy::Public, 2, t0);
+        assert_eq!(r.renew(B, &old, TTL, t0), Err(LeaseError::NotHeld));
+        assert_eq!(r.release(B, &old, t0), Err(LeaseError::NotHeld));
+    }
+
+    #[test]
+    fn read_unplugged_absent() {
+        let (mut r, t0) = reg();
+        r.board_gone(B);
+        assert_eq!(r.can_read(B, None, t0), Err(LeaseError::Absent));
     }
 
     #[test]
