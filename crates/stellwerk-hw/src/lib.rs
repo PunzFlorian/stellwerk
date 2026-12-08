@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
 
-use probe_rs::flashing::{self, BinLoader, BinOptions, DownloadOptions, ImageLoader};
 use nusb::MaybeFuture;
+use probe_rs::flashing::{self, BinLoader, BinOptions, DownloadOptions, ImageLoader};
 use probe_rs::probe::Probe;
 use probe_rs::{Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
@@ -134,5 +134,7 @@ fn download_bin(s: &mut Session, path: &Path, base: u64) -> Result<()> {
 fn download(s: &mut Session, path: &Path, loader: impl ImageLoader) -> Result<()> {
     let mut options = DownloadOptions::default();
     options.keep_unwritten_bytes = true;
-    Ok(flashing::download_file_with_options(s, path, loader, options)?)
+    Ok(flashing::download_file_with_options(
+        s, path, loader, options,
+    )?)
 }

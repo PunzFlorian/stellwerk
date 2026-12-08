@@ -63,7 +63,10 @@ fn main() -> stellwerk_hw::Result<()> {
                         }
                     }
                 }
-                println!("read {total} bytes; first: {:?}", String::from_utf8_lossy(&sample));
+                println!(
+                    "read {total} bytes; first: {:?}",
+                    String::from_utf8_lossy(&sample)
+                );
             }
             ["quit"] => break,
             [] => {}

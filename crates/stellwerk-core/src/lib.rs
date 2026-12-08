@@ -86,7 +86,9 @@ impl fmt::Display for LeaseError {
             ),
             LeaseError::NotHeld => f.write_str("no live lease for this token"),
             LeaseError::Absent => f.write_str("board not present"),
-            LeaseError::InvalidTtl => write!(f, "ttl must be between 1s and {}s", MAX_TTL.as_secs()),
+            LeaseError::InvalidTtl => {
+                write!(f, "ttl must be between 1s and {}s", MAX_TTL.as_secs())
+            }
         }
     }
 }
@@ -252,7 +254,12 @@ impl Registry {
 
     /// The live lease matching `token`, for renew and release. Anything else is
     /// `NotHeld`: the caller's lease is gone, whoever holds the board now.
-    fn held_mut(&mut self, id: &str, token: &Token, now: Instant) -> Result<&mut Lease, LeaseError> {
+    fn held_mut(
+        &mut self,
+        id: &str,
+        token: &Token,
+        now: Instant,
+    ) -> Result<&mut Lease, LeaseError> {
         let slot = self.slots.get_mut(id).ok_or(LeaseError::NotHeld)?;
         match slot.lease.as_mut().filter(|l| now < l.expires_at) {
             Some(l) if &l.token == token => Ok(l),
@@ -286,8 +293,16 @@ mod tests {
     }
 
     fn claim(r: &mut Registry, who: &str, read: ReadPolicy, secret: u8, now: Instant) -> Token {
-        r.claim(B, who.into(), "flash test".into(), read, TTL, [secret; 16], now)
-            .unwrap()
+        r.claim(
+            B,
+            who.into(),
+            "flash test".into(),
+            read,
+            TTL,
+            [secret; 16],
+            now,
+        )
+        .unwrap()
     }
 
     fn busy_holder(e: LeaseError) -> String {
@@ -309,7 +324,15 @@ mod tests {
         let (mut r, t0) = reg();
         claim(&mut r, "a", ReadPolicy::Public, 1, t0);
         let err = r
-            .claim(B, "b".into(), "x".into(), ReadPolicy::Public, TTL, [2; 16], t0 + secs(10))
+            .claim(
+                B,
+                "b".into(),
+                "x".into(),
+                ReadPolicy::Public,
+                TTL,
+                [2; 16],
+                t0 + secs(10),
+            )
             .unwrap_err();
         assert_eq!(
             err,
@@ -327,7 +350,10 @@ mod tests {
         let (mut r, t0) = reg();
         claim(&mut r, "agent-1", ReadPolicy::Public, 1, t0);
         let err = r.check(B, None, t0 + secs(100)).unwrap_err();
-        assert_eq!(err.to_string(), "busy, held by agent-1 (flash test, expires in 500s)");
+        assert_eq!(
+            err.to_string(),
+            "busy, held by agent-1 (flash test, expires in 500s)"
+        );
     }
 
     #[test]
@@ -364,7 +390,10 @@ mod tests {
         let (mut r, t0) = reg();
         let old = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
         claim(&mut r, "b", ReadPolicy::Public, 2, t0 + TTL);
-        assert_eq!(busy_holder(r.check(B, Some(&old), t0 + TTL).unwrap_err()), "b");
+        assert_eq!(
+            busy_holder(r.check(B, Some(&old), t0 + TTL).unwrap_err()),
+            "b"
+        );
     }
 
     #[test]
@@ -395,7 +424,10 @@ mod tests {
         let tok = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
         r.renew(B, &tok, secs(60), t0 + secs(500)).unwrap();
         assert_eq!(r.check(B, Some(&tok), t0 + secs(559)), Ok(()));
-        assert_eq!(r.check(B, Some(&tok), t0 + secs(560)), Err(LeaseError::NotHeld));
+        assert_eq!(
+            r.check(B, Some(&tok), t0 + secs(560)),
+            Err(LeaseError::NotHeld)
+        );
     }
 
     #[test]
@@ -411,15 +443,29 @@ mod tests {
         let (mut r, t0) = reg();
         for ttl in [Duration::ZERO, MAX_TTL + secs(1), Duration::MAX] {
             let err = r
-                .claim(B, "a".into(), "x".into(), ReadPolicy::Public, ttl, [1; 16], t0)
+                .claim(
+                    B,
+                    "a".into(),
+                    "x".into(),
+                    ReadPolicy::Public,
+                    ttl,
+                    [1; 16],
+                    t0,
+                )
                 .unwrap_err();
             assert_eq!(err, LeaseError::InvalidTtl);
         }
         assert_eq!(r.check(B, None, t0), Err(LeaseError::NotHeld));
 
         let tok = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
-        assert_eq!(r.renew(B, &tok, Duration::ZERO, t0), Err(LeaseError::InvalidTtl));
-        assert_eq!(r.renew(B, &tok, MAX_TTL + secs(1), t0), Err(LeaseError::InvalidTtl));
+        assert_eq!(
+            r.renew(B, &tok, Duration::ZERO, t0),
+            Err(LeaseError::InvalidTtl)
+        );
+        assert_eq!(
+            r.renew(B, &tok, MAX_TTL + secs(1), t0),
+            Err(LeaseError::InvalidTtl)
+        );
         assert_eq!(r.check(B, Some(&tok), t0 + secs(599)), Ok(()));
     }
 
@@ -460,7 +506,10 @@ mod tests {
         assert_eq!(r.can_read(B, Some(&tok), t0), Ok(()));
         assert_eq!(busy_holder(r.can_read(B, None, t0).unwrap_err()), "a");
         let other = Token::from_bytes([9; 16]);
-        assert_eq!(busy_holder(r.can_read(B, Some(&other), t0).unwrap_err()), "a");
+        assert_eq!(
+            busy_holder(r.can_read(B, Some(&other), t0).unwrap_err()),
+            "a"
+        );
     }
 
     #[test]
@@ -473,10 +522,26 @@ mod tests {
     #[test]
     fn claim_absent_board_refused() {
         let (mut r, t0) = reg();
-        let unknown = r.claim("nope", "a".into(), "x".into(), ReadPolicy::Public, TTL, [1; 16], t0);
+        let unknown = r.claim(
+            "nope",
+            "a".into(),
+            "x".into(),
+            ReadPolicy::Public,
+            TTL,
+            [1; 16],
+            t0,
+        );
         assert_eq!(unknown, Err(LeaseError::Absent));
         r.board_gone(B);
-        let gone = r.claim(B, "a".into(), "x".into(), ReadPolicy::Public, TTL, [1; 16], t0);
+        let gone = r.claim(
+            B,
+            "a".into(),
+            "x".into(),
+            ReadPolicy::Public,
+            TTL,
+            [1; 16],
+            t0,
+        );
         assert_eq!(gone, Err(LeaseError::Absent));
     }
 
