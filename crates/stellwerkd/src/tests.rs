@@ -73,6 +73,12 @@ impl Hw for Fake {
 
 struct FakeBoard(Fake);
 
+impl Drop for FakeBoard {
+    fn drop(&mut self) {
+        self.0.world().log.push("released".into());
+    }
+}
+
 impl Board for FakeBoard {
     fn flash(&mut self, image: &IdfImage) -> Result<()> {
         let mut w = self.0.world();
@@ -507,6 +513,8 @@ async fn manual_mode_attach_and_detach() {
         d.call(Method::POST, &detach, None, None).await.0,
         StatusCode::NO_CONTENT
     );
+    // 204 means the daemon no longer holds the hardware.
+    assert_eq!(d.fake.world().log.last().unwrap(), "released");
     assert_eq!(d.board(B).await["state"], "detached");
     let (s, _) = d
         .json(

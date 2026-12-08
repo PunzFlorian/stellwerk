@@ -366,7 +366,10 @@ impl<H: Hw> Discovery<H> {
             publish_locked(&mut st, &self.devs);
             old
         };
-        quit(old);
+        // Answer only once the board thread has let go of the hardware.
+        if let Some(thread) = quit(old) {
+            let _ = thread.join();
+        }
         Ok(())
     }
 
@@ -377,8 +380,8 @@ impl<H: Hw> Discovery<H> {
         if matches!(dev.kind, Kind::Attached { generation: g, .. } if g == generation) {
             // The thread is exiting; dropping its handle detaches it.
             dev.kind = Kind::Waiting {
-                next: Instant::now(),
-                backoff: Duration::ZERO,
+                next: Instant::now() + self.timing.backoff_min,
+                backoff: self.timing.backoff_min,
                 held: false,
             };
         }
@@ -448,12 +451,21 @@ fn board_thread(
             Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
+        let private_before = {
+            let mut st = shared.lock();
+            let now = Instant::now();
+            st.ring(id, now).private
+        };
         match board.read(&mut buf) {
             Ok(0) => break "serial port closed".into(),
             Ok(n) => {
                 let mut st = shared.lock();
                 let now = Instant::now();
-                st.ring(id, now).push(&buf[..n]);
+                let ring = st.ring(id, now);
+                // Read under a private lease that ended meanwhile: not for anyone else.
+                if !(private_before && !ring.private) {
+                    ring.push(&buf[..n]);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => break format!("serial read: {e}"),

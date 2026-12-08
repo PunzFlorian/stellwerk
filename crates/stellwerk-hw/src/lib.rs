@@ -128,6 +128,9 @@ impl Esp32Board {
         };
 
         let idcodes = read_idcodes(&device, &jtag)?;
+        if idcodes.is_empty() {
+            return Err("JTAG scan found no IDCODE".into());
+        }
         if !idcodes.contains(&ESP32S3_IDCODE) {
             let found: Vec<_> = idcodes.iter().map(|c| format!("{c:#010x}")).collect();
             return Err(AttachError::Unsupported(format!(
