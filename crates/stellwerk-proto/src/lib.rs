@@ -1,1 +1,94 @@
-//! Request/response types shared by stellwerkd and its clients.
+//! Request and response bodies of the stellwerkd API, shared by the daemon and clients.
+//!
+//! Durations are whole seconds. A token is 32 lowercase hex characters, sent as
+//! `Authorization: Bearer <token>`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Response header of `GET /boards/{id}/serial`: offset of the first byte returned.
+/// Larger than the requested `since` when older bytes were dropped or cleared.
+pub const SERIAL_START_HEADER: &str = "stellwerk-start";
+/// Response header of `GET /boards/{id}/serial`: the `since` for the next read.
+pub const SERIAL_NEXT_HEADER: &str = "stellwerk-next";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadPolicy {
+    /// Everyone may read the board's serial output.
+    Public,
+    /// Only the lease holder may read it.
+    Private,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseInfo {
+    pub holder: String,
+    pub purpose: String,
+    pub read: ReadPolicy,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardState {
+    /// The daemon holds the board; it can be leased.
+    Attached,
+    /// Another process holds the board's JTAG interface or serial port.
+    HeldElsewhere,
+    /// Not a chip Stellwerk supports (`chip` says what was found); never attached.
+    Unsupported,
+    /// Connected, not held by the daemon: manual mode, a detach, or an attach that
+    /// failed and is retried.
+    Detached,
+}
+
+/// A connected board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Board {
+    /// USB serial number, for example `80:B5:4E:E9:98:74`.
+    pub id: String,
+    /// `esp32s3` once attached; for an unsupported board, what its IDCODE scan found.
+    pub chip: Option<String>,
+    pub state: BoardState,
+    pub lease: Option<LeaseInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    pub holder: String,
+    pub purpose: String,
+    pub read: ReadPolicy,
+    pub ttl_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimResponse {
+    pub token: String,
+    pub lease: LeaseInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewRequest {
+    pub ttl_secs: u64,
+}
+
+/// An ESP-IDF image. Paths must be absolute: the daemon does not share the client's
+/// working directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashRequest {
+    pub elf: PathBuf,
+    pub bootloader: PathBuf,
+    pub partition_table: PathBuf,
+    pub app_partition: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Stable machine-readable code, for example `busy` or `not_held`.
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseInfo>,
+}

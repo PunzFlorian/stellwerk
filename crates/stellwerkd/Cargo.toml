@@ -5,4 +5,17 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-lite = "2"
+getrandom = "0.3"
+libc = "0.2"
+nusb = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stellwerk-core = { path = "../stellwerk-core" }
 stellwerk-hw = { path = "../stellwerk-hw" }
+stellwerk-proto = { path = "../stellwerk-proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

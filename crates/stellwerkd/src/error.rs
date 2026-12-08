@@ -1,0 +1,105 @@
+//! API errors: an HTTP status plus the JSON body `{code, message, lease?}`.
+
+use std::time::Duration;
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use stellwerk_core::{LeaseError, LeaseInfo, ReadPolicy};
+use stellwerk_proto as proto;
+
+#[derive(Clone, Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub lease: Option<proto::LeaseInfo>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            lease: None,
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    pub fn unauthorized(message: &str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub fn absent() -> Self {
+        LeaseError::Absent.into()
+    }
+
+    pub fn hardware(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "hardware", message)
+    }
+
+    pub fn shutting_down() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "daemon is shutting down",
+        )
+    }
+
+    pub fn lease_expiring(left: Duration) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "lease_expiring",
+            format!("lease expires in {}s, renew first", left.as_secs()),
+        )
+    }
+}
+
+impl From<LeaseError> for ApiError {
+    fn from(e: LeaseError) -> Self {
+        let (status, code) = match &e {
+            LeaseError::Busy(_) => (StatusCode::CONFLICT, "busy"),
+            LeaseError::NotHeld => (StatusCode::FORBIDDEN, "not_held"),
+            LeaseError::Absent => (StatusCode::NOT_FOUND, "absent"),
+            LeaseError::InvalidTtl => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_ttl"),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        };
+        let lease = match &e {
+            LeaseError::Busy(l) => Some(lease_info(l)),
+            _ => None,
+        };
+        Self {
+            status,
+            code,
+            message: e.to_string(),
+            lease,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = proto::ErrorBody {
+            code: self.code.into(),
+            message: self.message,
+            lease: self.lease,
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+pub fn lease_info(l: &LeaseInfo) -> proto::LeaseInfo {
+    proto::LeaseInfo {
+        holder: l.holder.clone(),
+        purpose: l.purpose.clone(),
+        read: match l.read {
+            ReadPolicy::Private => proto::ReadPolicy::Private,
+            _ => proto::ReadPolicy::Public,
+        },
+        expires_in_secs: l.expires_in.as_secs(),
+    }
+}

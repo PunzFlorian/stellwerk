@@ -1,15 +1,15 @@
 //! Board discovery, exclusive claim, flash/reset, serial.
 //!
-//! Step 1 (proof) state: one concrete ESP32 board with built-in USB-Serial-JTAG.
-//! The `Board` trait and the fake impl come once the proof holds.
+//! ESP32-S3 with built-in USB-Serial-JTAG only. The daemon reaches the hardware through
+//! [`scan`] and [`Esp32Board::attach`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
-use probe_rs::flashing::{self, BinLoader, BinOptions, DownloadOptions, ImageLoader};
-use probe_rs::probe::Probe;
+use probe_rs::flashing::{self, DownloadOptions, ImageLoader};
+use probe_rs::probe::{JtagAccess, Probe};
 use probe_rs::{Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use probe_rs_espressif::image_format::IdfLoader;
@@ -42,45 +42,116 @@ pub struct Esp32Board {
     pub cdc_path: String,
 }
 
+/// JTAG IDCODE of each ESP32-S3 core TAP (probe-rs target esp32s3.yaml). ESP32 and
+/// ESP32-S2 share it but have no USB-Serial-JTAG, so behind 303a:1001 it means ESP32-S3.
+pub const ESP32S3_IDCODE: u32 = 0x120034e5;
+
+/// Why [`Esp32Board::attach`] did not attach.
+#[derive(Debug)]
+pub enum AttachError {
+    /// Another process holds the JTAG interface or the CDC port.
+    HeldElsewhere,
+    /// Not an ESP32-S3. Carries a description of what the IDCODE scan found.
+    Unsupported(String),
+    Failed(Error),
+}
+
+impl<E: Into<Error>> From<E> for AttachError {
+    fn from(e: E) -> Self {
+        AttachError::Failed(e.into())
+    }
+}
+
+/// Connected ESP USB-Serial-JTAG devices: USB serial and the per-plug device id, which
+/// changes on a replug.
+pub fn scan() -> Result<Vec<(String, nusb::DeviceId)>> {
+    Ok(nusb::list_devices()
+        .wait()?
+        .filter(|d| d.vendor_id() == ESPRESSIF_VID && d.product_id() == USB_SERIAL_JTAG_PID)
+        .filter_map(|d| Some((d.serial_number()?.to_owned(), d.id())))
+        .collect())
+}
+
+/// The IDCODEs in a DR scan taken right after a TAP reset, `bits` LSB first. A TAP in
+/// BYPASS shifts out one 0 bit; the scan ends at the all-ones fill shifted in.
+pub fn parse_idcodes(bits: &[bool]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bits.len() {
+        if !bits[i] {
+            i += 1;
+            continue;
+        }
+        let Some(word) = bits.get(i..i + 32) else {
+            break;
+        };
+        let id = word
+            .iter()
+            .rev()
+            .fold(0u32, |acc, &b| (acc << 1) | u32::from(b));
+        if id == u32::MAX {
+            break;
+        }
+        out.push(id);
+        i += 32;
+    }
+    out
+}
+
 impl Esp32Board {
-    /// Claim the board with USB serial number `serial` (the chip's MAC).
-    pub fn claim(serial: &str, chip: &str) -> Result<Self> {
+    /// Attach the device with id `id`: claim its JTAG interface, check by IDCODE that it
+    /// is an ESP32-S3, then open its CDC port, waiting up to `cdc_wait` for the tty to
+    /// appear. Nothing here halts or resets the CPU; the IDCODE read only clocks the TAP.
+    pub fn attach(
+        id: nusb::DeviceId,
+        cdc_wait: Duration,
+    ) -> std::result::Result<Self, AttachError> {
         static PLUGIN: Once = Once::new();
         PLUGIN.call_once(probe_rs_espressif::register_plugin);
 
         let info = nusb::list_devices()
             .wait()?
-            .find(|d| {
-                d.vendor_id() == ESPRESSIF_VID
-                    && d.product_id() == USB_SERIAL_JTAG_PID
-                    && d.serial_number() == Some(serial)
-            })
-            .ok_or_else(|| format!("no ESP USB-JTAG device with serial {serial}"))?;
+            .find(|d| d.id() == id)
+            .ok_or("device left the bus")?;
+        let serial = info.serial_number().ok_or("no USB serial")?.to_owned();
         let jtag_number = info
             .interfaces()
             .find(|i| i.class() == 0xff)
             .ok_or("no vendor (JTAG) interface")?
             .interface_number();
         let device = info.open().wait()?;
-        let jtag = device.claim_interface(jtag_number).wait()?;
+        let jtag = match device.claim_interface(jtag_number).wait() {
+            Ok(i) => i,
+            // macOS kIOReturnExclusiveAccess (0xe00002c5), Linux EBUSY.
+            Err(e) if e.kind() == nusb::ErrorKind::Busy => return Err(AttachError::HeldElsewhere),
+            Err(e) => return Err(e.into()),
+        };
 
-        let cdc_path = serialport::available_ports()?
-            .into_iter()
-            .find(|p| {
-                matches!(&p.port_type, SerialPortType::UsbPort(u)
-                    if u.vid == ESPRESSIF_VID && u.serial_number.as_deref() == Some(serial))
-                    && !p.port_name.starts_with("/dev/tty.")
-            })
-            .map(|p| p.port_name)
-            .ok_or_else(|| format!("no CDC port with serial {serial}"))?;
-        // serialport opens exclusive by default on unix (TIOCEXCL).
-        let cdc = serialport::new(&cdc_path, 115_200)
-            .timeout(Duration::from_millis(100))
-            .open()?;
+        let idcodes = read_idcodes(&device, &jtag)?;
+        if !idcodes.contains(&ESP32S3_IDCODE) {
+            let found: Vec<_> = idcodes.iter().map(|c| format!("{c:#010x}")).collect();
+            return Err(AttachError::Unsupported(format!(
+                "IDCODE [{}]",
+                found.join(", ")
+            )));
+        }
+
+        let deadline = Instant::now() + cdc_wait;
+        let (cdc, cdc_path) = loop {
+            match open_cdc(&serial) {
+                Ok(found) => break found,
+                // EBUSY or a held flock: another process has the port.
+                Err(e) if e.kind() == serialport::ErrorKind::NoDevice => {
+                    return Err(AttachError::HeldElsewhere);
+                }
+                Err(e) if Instant::now() >= deadline => return Err(e.into()),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
 
         Ok(Self {
-            serial: serial.into(),
-            chip: chip.into(),
+            serial,
+            chip: "esp32s3".into(),
             device,
             jtag,
             cdc,
@@ -101,13 +172,8 @@ impl Esp32Board {
     }
 
     /// Write `image` and reset. Touches only the sectors the image covers.
-    pub fn flash(&mut self, image: &IdfImage, blank_otadata: Option<u64>) -> Result<()> {
+    pub fn flash(&mut self, image: &IdfImage) -> Result<()> {
         self.with_session(|s| {
-            if let Some(addr) = blank_otadata {
-                let ff = std::env::temp_dir().join("stellwerk-otadata-ff.bin");
-                std::fs::write(&ff, [0xffu8; 0x2000])?;
-                download_bin(s, &ff, addr)?;
-            }
             let loader = IdfLoader {
                 bootloader: Some(image.bootloader.clone()),
                 partition_table: Some(image.partition_table.clone()),
@@ -120,12 +186,39 @@ impl Esp32Board {
     }
 }
 
-fn download_bin(s: &mut Session, path: &Path, base: u64) -> Result<()> {
-    let loader = BinLoader(BinOptions {
-        base_address: Some(base),
-        skip: 0,
-    });
-    download(s, path, loader)
+/// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
+/// shifts all of them out. Read-only: no debug register is touched.
+fn read_idcodes(device: &nusb::Device, jtag: &nusb::Interface) -> Result<Vec<u32>> {
+    let mut esp = EspUsbJtag::from_interface(device, jtag.clone())?;
+    esp.tap_reset()?;
+    let dr = esp.write_dr(&[0xff; 16], 128)?;
+    let bits: Vec<bool> = (0..dr.len()).map(|i| dr[i]).collect();
+    Ok(parse_idcodes(&bits))
+}
+
+/// Find and open the CDC port of the board with USB serial `serial`. Not found is
+/// `Io(NotFound)`; a port another process holds is `NoDevice`.
+fn open_cdc(serial: &str) -> serialport::Result<(Box<dyn SerialPort>, String)> {
+    let path = serialport::available_ports()?
+        .into_iter()
+        .find(|p| {
+            matches!(&p.port_type, SerialPortType::UsbPort(u)
+                if u.vid == ESPRESSIF_VID && u.serial_number.as_deref() == Some(serial))
+                && !p.port_name.starts_with("/dev/tty.")
+        })
+        .map(|p| p.port_name)
+        .ok_or_else(|| {
+            serialport::Error::new(
+                serialport::ErrorKind::Io(std::io::ErrorKind::NotFound),
+                format!("no CDC port with serial {serial}"),
+            )
+        })?;
+    // serialport opens exclusive by default on unix (TIOCEXCL). Never try_clone it:
+    // dropping any clone runs TIOCNXCL and ends exclusivity for the whole tty.
+    let cdc = serialport::new(&path, 115_200)
+        .timeout(Duration::from_millis(100))
+        .open()?;
+    Ok((cdc, path))
 }
 
 /// Every flash goes through here. The esp32s3 flash algorithm erases 64 KiB sectors, so
@@ -137,4 +230,30 @@ fn download(s: &mut Session, path: &Path, loader: impl ImageLoader) -> Result<()
     Ok(flashing::download_file_with_options(
         s, path, loader, options,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits_of(words: &[(u32, usize)]) -> Vec<bool> {
+        words
+            .iter()
+            .flat_map(|&(w, n)| (0..n).map(move |i| w >> i & 1 == 1))
+            .collect()
+    }
+
+    #[test]
+    fn parse_idcodes_s3_two_taps_then_fill() {
+        let bits = bits_of(&[(ESP32S3_IDCODE, 32), (ESP32S3_IDCODE, 32), (u32::MAX, 32)]);
+        assert_eq!(parse_idcodes(&bits), [ESP32S3_IDCODE, ESP32S3_IDCODE]);
+    }
+
+    #[test]
+    fn parse_idcodes_riscv_and_bypass() {
+        // One BYPASS bit, then an ESP32-C3 TAP, then fill.
+        let bits = bits_of(&[(0, 1), (0x5c25, 32), (u32::MAX, 32)]);
+        assert_eq!(parse_idcodes(&bits), [0x5c25]);
+        assert!(parse_idcodes(&bits_of(&[(u32::MAX, 32)])).is_empty());
+    }
 }

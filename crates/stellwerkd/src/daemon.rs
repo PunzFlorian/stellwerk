@@ -1,0 +1,494 @@
+//! Shared state, the discovery thread and the per-board threads.
+//!
+//! Discovery owns the set of connected devices and decides what to attach. Each attached
+//! board gets one std thread that owns its hardware handle, runs commands one at a time
+//! and reads serial output in between. The registry, the board list and the serial rings
+//! sit behind one std Mutex; `Instant::now()` is read only while holding it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use stellwerk_core::{ReadPolicy, Registry, Token};
+use stellwerk_proto::BoardState;
+use tokio::sync::{oneshot, watch};
+
+use crate::error::ApiError;
+use crate::hw::{AttachError, Board, Hw, IdfImage};
+use crate::ring::Ring;
+
+/// A flash needs at least this much lease left when it starts.
+pub const FLASH_MIN_LEASE: Duration = Duration::from_secs(60);
+
+pub type Reply = oneshot::Sender<Result<(), ApiError>>;
+
+pub struct Shared {
+    pub state: Mutex<State>,
+    pub events: mpsc::Sender<Event>,
+    /// Becomes true on the first SIGTERM/SIGINT.
+    pub shutdown: watch::Sender<bool>,
+}
+
+impl Shared {
+    pub fn new(events: mpsc::Sender<Event>) -> Self {
+        Self {
+            state: Mutex::default(),
+            events,
+            shutdown: watch::Sender::new(false),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub reg: Registry,
+    /// Connected boards, as discovery last published them.
+    pub boards: BTreeMap<String, Entry>,
+    /// Serial output per board id. Kept across re-attach so offsets stay monotonic.
+    pub rings: HashMap<String, Ring>,
+}
+
+pub struct Entry {
+    pub chip: Option<String>,
+    pub state: BoardState,
+    /// The board thread's inbox, while attached.
+    pub cmd: Option<mpsc::Sender<Msg>>,
+}
+
+impl State {
+    /// The ring of board `id`, cleared if a private lease started or ended since it was
+    /// last touched. Clearing here catches a private lease's passive expiry.
+    pub fn ring(&mut self, id: &str, now: Instant) -> &mut Ring {
+        let private = self.private(id, now);
+        let ring = self.rings.entry(id.to_owned()).or_default();
+        if ring.private != private {
+            ring.clear();
+            ring.private = private;
+        }
+        ring
+    }
+
+    /// Call after a claim or release: clears the ring when a private lease starts or
+    /// ends, also when one private lease directly follows another.
+    pub fn lease_changed(&mut self, id: &str, now: Instant) {
+        let private = self.private(id, now);
+        let ring = self.rings.entry(id.to_owned()).or_default();
+        if private || ring.private {
+            ring.clear();
+        }
+        ring.private = private;
+    }
+
+    fn private(&self, id: &str, now: Instant) -> bool {
+        self.reg
+            .status(id, now)
+            .and_then(|s| s.lease)
+            .is_some_and(|l| l.read == ReadPolicy::Private)
+    }
+}
+
+pub enum Event {
+    /// The USB bus changed, or might have.
+    Rescan,
+    Attach(String, Reply),
+    Detach(String, Reply),
+    /// A board thread ended on a hardware error. Carries the attach generation.
+    Died(String, u64),
+    Shutdown,
+}
+
+pub enum Msg {
+    Cmd(Cmd),
+    Quit,
+}
+
+pub struct Cmd {
+    pub op: Op,
+    pub token: Token,
+    pub reply: Reply,
+}
+
+pub enum Op {
+    Flash(IdfImage),
+    Reset,
+    Write(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Timing {
+    /// Rescan this often even without hotplug events.
+    pub backstop: Duration,
+    /// Retry a board another process holds this often.
+    pub held_retry: Duration,
+    /// Failed attaches back off from `backoff_min`, doubling up to `backoff_max`.
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            backstop: Duration::from_secs(2),
+            held_retry: Duration::from_secs(5),
+            backoff_min: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(5),
+        }
+    }
+}
+
+struct Dev<K> {
+    key: K,
+    chip: Option<String>,
+    /// Attach this board when possible: auto mode, or an attach request. A detach
+    /// clears it until the device is replugged.
+    want: bool,
+    kind: Kind,
+}
+
+enum Kind {
+    Attached {
+        cmd: mpsc::Sender<Msg>,
+        thread: JoinHandle<()>,
+        generation: u64,
+    },
+    /// Not attached; if wanted, the next attempt is due at `next`.
+    Waiting {
+        next: Instant,
+        backoff: Duration,
+        held: bool,
+    },
+    Unsupported,
+}
+
+struct Discovery<H: Hw> {
+    hw: H,
+    shared: Arc<Shared>,
+    timing: Timing,
+    auto: bool,
+    devs: HashMap<String, Dev<H::Key>>,
+    generation: u64,
+}
+
+pub fn spawn_discovery<H: Hw>(
+    hw: H,
+    shared: Arc<Shared>,
+    events: mpsc::Receiver<Event>,
+    timing: Timing,
+    auto: bool,
+) -> JoinHandle<()> {
+    let mut d = Discovery {
+        hw,
+        shared,
+        timing,
+        auto,
+        devs: HashMap::new(),
+        generation: 0,
+    };
+    std::thread::spawn(move || d.run(events))
+}
+
+impl<H: Hw> Discovery<H> {
+    fn run(&mut self, events: mpsc::Receiver<Event>) {
+        let mut next_scan = Instant::now();
+        loop {
+            let now = Instant::now();
+            let due = self.next_retry().map_or(next_scan, |r| r.min(next_scan));
+            match events.recv_timeout(due.saturating_duration_since(now)) {
+                Ok(Event::Rescan) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Event::Attach(id, reply)) => {
+                    let _ = reply.send(self.attach_request(&id));
+                }
+                Ok(Event::Detach(id, reply)) => {
+                    let _ = reply.send(self.detach_request(&id));
+                }
+                Ok(Event::Died(id, generation)) => self.died(&id, generation),
+                Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    let threads: Vec<_> = self
+                        .devs
+                        .drain()
+                        .filter_map(|(_, d)| quit(d.kind))
+                        .collect();
+                    self.publish();
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    return;
+                }
+            }
+            self.rescan();
+            self.retry_due();
+            self.publish();
+            next_scan = Instant::now() + self.timing.backstop;
+        }
+    }
+
+    fn rescan(&mut self) {
+        let found = match self.hw.scan() {
+            Ok(f) => f,
+            Err(e) => return eprintln!("usb scan failed: {e}"),
+        };
+        // A device with a new key is a replug: drop the old entry, start fresh.
+        let gone: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|(id, d)| !found.iter().any(|(f, k)| f == *id && *k == d.key))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            quit(self.devs.remove(&id).expect("listed").kind);
+        }
+        for (id, key) in found {
+            self.devs.entry(id).or_insert(Dev {
+                key,
+                chip: None,
+                want: self.auto,
+                kind: Kind::Waiting {
+                    next: Instant::now(),
+                    backoff: Duration::ZERO,
+                    held: false,
+                },
+            });
+        }
+    }
+
+    fn next_retry(&self) -> Option<Instant> {
+        self.devs
+            .values()
+            .filter(|d| d.want)
+            .filter_map(|d| match d.kind {
+                Kind::Waiting { next, .. } => Some(next),
+                _ => None,
+            })
+            .min()
+    }
+
+    fn retry_due(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|(_, d)| d.want && matches!(d.kind, Kind::Waiting { next, .. } if next <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if let Err(e) = self.try_attach(&id) {
+                eprintln!("attach {id}: {}", e.message);
+            }
+        }
+    }
+
+    fn try_attach(&mut self, id: &str) -> Result<(), ApiError> {
+        let timing = self.timing;
+        let dev = self.devs.get_mut(id).ok_or_else(ApiError::absent)?;
+        let backoff = match dev.kind {
+            Kind::Attached { .. } => return Ok(()),
+            Kind::Unsupported => return Err(unsupported(dev.chip.as_deref())),
+            Kind::Waiting { backoff, .. } => backoff,
+        };
+        let now = Instant::now();
+        match self.hw.attach(dev.key) {
+            Ok(board) => {
+                self.generation += 1;
+                let (tx, rx) = mpsc::channel();
+                let (shared, owned_id, generation) =
+                    (self.shared.clone(), id.to_owned(), self.generation);
+                let thread = std::thread::spawn(move || {
+                    board_thread(&owned_id, board, &rx, &shared, generation)
+                });
+                dev.chip = Some("esp32s3".into());
+                dev.kind = Kind::Attached {
+                    cmd: tx,
+                    thread,
+                    generation,
+                };
+                Ok(())
+            }
+            Err(AttachError::HeldElsewhere) => {
+                dev.kind = Kind::Waiting {
+                    next: now + timing.held_retry,
+                    backoff: Duration::ZERO,
+                    held: true,
+                };
+                Err(ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "held_elsewhere",
+                    "board is held by another process",
+                ))
+            }
+            Err(AttachError::Unsupported(chip)) => {
+                dev.chip = Some(chip);
+                dev.kind = Kind::Unsupported;
+                Err(unsupported(dev.chip.as_deref()))
+            }
+            Err(AttachError::Failed(e)) => {
+                let backoff = (backoff * 2).clamp(timing.backoff_min, timing.backoff_max);
+                dev.kind = Kind::Waiting {
+                    next: now + backoff,
+                    backoff,
+                    held: false,
+                };
+                Err(ApiError::hardware(format!("attach failed: {e}")))
+            }
+        }
+    }
+
+    fn attach_request(&mut self, id: &str) -> Result<(), ApiError> {
+        self.rescan();
+        self.devs.get_mut(id).ok_or_else(ApiError::absent)?.want = true;
+        let r = self.try_attach(id);
+        self.publish();
+        r
+    }
+
+    fn detach_request(&mut self, id: &str) -> Result<(), ApiError> {
+        let dev = self.devs.get_mut(id).ok_or_else(ApiError::absent)?;
+        let old = {
+            let mut st = self.shared.lock();
+            if let Some(lease) = st.reg.status(id, Instant::now()).and_then(|s| s.lease) {
+                return Err(stellwerk_core::LeaseError::Busy(lease).into());
+            }
+            dev.want = false;
+            let old = std::mem::replace(
+                &mut dev.kind,
+                Kind::Waiting {
+                    next: Instant::now(),
+                    backoff: Duration::ZERO,
+                    held: false,
+                },
+            );
+            // Unpublish under the same lock as the lease check, so no claim slips in.
+            publish_locked(&mut st, &self.devs);
+            old
+        };
+        quit(old);
+        Ok(())
+    }
+
+    fn died(&mut self, id: &str, generation: u64) {
+        let Some(dev) = self.devs.get_mut(id) else {
+            return;
+        };
+        if matches!(dev.kind, Kind::Attached { generation: g, .. } if g == generation) {
+            // The thread is exiting; dropping its handle detaches it.
+            dev.kind = Kind::Waiting {
+                next: Instant::now(),
+                backoff: Duration::ZERO,
+                held: false,
+            };
+        }
+    }
+
+    fn publish(&self) {
+        publish_locked(&mut self.shared.lock(), &self.devs);
+    }
+}
+
+/// Tell a board thread to stop. Returns its handle, to join on shutdown.
+fn quit(kind: Kind) -> Option<JoinHandle<()>> {
+    match kind {
+        Kind::Attached { cmd, thread, .. } => {
+            let _ = cmd.send(Msg::Quit);
+            Some(thread)
+        }
+        _ => None,
+    }
+}
+
+fn unsupported(chip: Option<&str>) -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::CONFLICT,
+        "unsupported",
+        format!("unsupported chip: {}", chip.unwrap_or("unknown")),
+    )
+}
+
+fn publish_locked<K>(st: &mut State, devs: &HashMap<String, Dev<K>>) {
+    st.boards = devs
+        .iter()
+        .map(|(id, d)| {
+            let (state, cmd) = match &d.kind {
+                Kind::Attached { cmd, .. } => (BoardState::Attached, Some(cmd.clone())),
+                Kind::Unsupported => (BoardState::Unsupported, None),
+                Kind::Waiting { held: true, .. } => (BoardState::HeldElsewhere, None),
+                Kind::Waiting { .. } => (BoardState::Detached, None),
+            };
+            let chip = d.chip.clone();
+            (id.clone(), Entry { chip, state, cmd })
+        })
+        .collect();
+    let held: Vec<&str> = st
+        .boards
+        .iter()
+        .filter(|(_, e)| e.state == BoardState::Attached)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    st.reg.reconcile(held);
+}
+
+fn board_thread(
+    id: &str,
+    mut board: Box<dyn Board>,
+    inbox: &mpsc::Receiver<Msg>,
+    shared: &Shared,
+    generation: u64,
+) {
+    let mut buf = vec![0u8; 4096];
+    let error = loop {
+        match inbox.try_recv() {
+            Ok(Msg::Cmd(cmd)) => match run(id, &mut *board, cmd, shared) {
+                Ok(()) => continue,
+                Err(e) => break e,
+            },
+            Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {}
+        }
+        match board.read(&mut buf) {
+            Ok(0) => break "serial port closed".into(),
+            Ok(n) => {
+                let mut st = shared.lock();
+                let now = Instant::now();
+                st.ring(id, now).push(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => break format!("serial read: {e}"),
+        }
+    };
+    eprintln!("board {id}: {error}; re-attaching");
+    drop(board);
+    let _ = shared.events.send(Event::Died(id.to_owned(), generation));
+}
+
+/// Run one command. An `Err` is a hardware error: the caller drops the board.
+fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(), String> {
+    let left = {
+        let st = shared.lock();
+        st.reg.check(id, Some(&cmd.token), Instant::now())
+    };
+    let refused = match (&cmd.op, left) {
+        _ if *shared.shutdown.borrow() => Some(ApiError::shutting_down()),
+        (_, Err(e)) => Some(e.into()),
+        (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Some(ApiError::lease_expiring(left)),
+        _ => None,
+    };
+    if let Some(e) = refused {
+        let _ = cmd.reply.send(Err(e));
+        return Ok(());
+    }
+    let result = match &cmd.op {
+        Op::Flash(image) => board
+            .flash(image)
+            .map_err(|e| format!("flash state unknown: {e}")),
+        Op::Reset => board.reset().map_err(|e| format!("reset failed: {e}")),
+        Op::Write(data) => board
+            .write(data)
+            .map_err(|e| format!("serial write failed: {e}")),
+    };
+    let _ = cmd.reply.send(result.clone().map_err(ApiError::hardware));
+    result
+}
