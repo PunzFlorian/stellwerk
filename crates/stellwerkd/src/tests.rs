@@ -1,0 +1,732 @@
+//! Daemon tests on fake hardware: discovery, attach states, leases over HTTP, the
+//! per-board thread and serial long-poll. Nothing here touches USB.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::daemon::{self, Shared, Timing};
+use crate::hw::{AttachError, Board, Hw, IdfImage, Result};
+
+const B: &str = "80:B5:4E:E9:98:74";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Behaviour {
+    Ok,
+    Held,
+    Unsupported,
+}
+
+#[derive(Default)]
+struct World {
+    /// Connected devices: serial, key, behaviour on attach.
+    devices: Vec<(String, u32, Behaviour)>,
+    attaches: u32,
+    log: Vec<String>,
+    /// Bytes the board will "send" on its serial port.
+    input: VecDeque<u8>,
+    /// The next flash fails.
+    fail_flash: bool,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<World>>);
+
+impl Fake {
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Hw for Fake {
+    type Key = u32;
+
+    fn scan(&self) -> Result<Vec<(String, u32)>> {
+        Ok(self
+            .world()
+            .devices
+            .iter()
+            .map(|(s, k, _)| (s.clone(), *k))
+            .collect())
+    }
+
+    fn attach(&self, key: u32) -> std::result::Result<Box<dyn Board>, AttachError> {
+        let mut w = self.world();
+        let behaviour = w.devices.iter().find(|d| d.1 == key).ok_or("gone")?.2;
+        match behaviour {
+            Behaviour::Held => Err(AttachError::HeldElsewhere),
+            Behaviour::Unsupported => Err(AttachError::Unsupported("IDCODE [0x00005c25]".into())),
+            Behaviour::Ok => {
+                w.attaches += 1;
+                Ok(Box::new(FakeBoard(self.clone())))
+            }
+        }
+    }
+}
+
+struct FakeBoard(Fake);
+
+impl Drop for FakeBoard {
+    fn drop(&mut self) {
+        self.0.world().log.push("released".into());
+    }
+}
+
+impl Board for FakeBoard {
+    fn flash(&mut self, image: &IdfImage) -> Result<()> {
+        let mut w = self.0.world();
+        if std::mem::take(&mut w.fail_flash) {
+            return Err("usb transfer failed".into());
+        }
+        w.log.push(format!("flash {}", image.elf.display()));
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.0.world().log.push("reset".into());
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut w = self.0.world();
+        if w.input.is_empty() {
+            drop(w);
+            std::thread::sleep(Duration::from_millis(2));
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = buf.len().min(w.input.len());
+        for (b, i) in buf.iter_mut().zip(w.input.drain(..n)) {
+            *b = i;
+        }
+        Ok(n)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(data).into_owned();
+        self.0.world().log.push(format!("write {text}"));
+        Ok(())
+    }
+}
+
+struct Daemon {
+    app: Router,
+    fake: Fake,
+    shared: Arc<Shared>,
+}
+
+fn start(devices: &[(&str, u32, Behaviour)], auto: bool) -> Daemon {
+    let fake = Fake::default();
+    fake.world().devices = devices
+        .iter()
+        .map(|(s, k, b)| (s.to_string(), *k, *b))
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let timing = Timing {
+        backstop: Duration::from_millis(10),
+        held_retry: Duration::from_millis(10),
+        backoff_min: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(10),
+    };
+    daemon::spawn_discovery(fake.clone(), shared.clone(), rx, timing, auto);
+    Daemon {
+        app: crate::api::router(shared.clone()),
+        fake,
+        shared,
+    }
+}
+
+impl Daemon {
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, HashMap<String, String>, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+            .collect();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn json(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (s, _, b) = self.call(method, uri, token, body).await;
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn board(&self, id: &str) -> Value {
+        let (_, list) = self.json(Method::GET, "/boards", None, None).await;
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    async fn wait_state(&self, id: &str, state: &str) -> Value {
+        for _ in 0..300 {
+            let b = self.board(id).await;
+            if b["state"] == state {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{id} never became {state}: {}", self.board(id).await);
+    }
+
+    async fn claim(&self, read: &str, ttl: u64) -> String {
+        let body = json!({"holder": "agent-1", "purpose": "test", "read": read, "ttl_secs": ttl});
+        let (s, v) = self
+            .json(
+                Method::POST,
+                &format!("/boards/{B}/lease"),
+                None,
+                Some(body),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let token = v["token"].as_str().unwrap().to_owned();
+        assert_eq!(token.len(), 32);
+        token
+    }
+
+    async fn flash(&self, token: Option<&str>) -> (StatusCode, Value) {
+        let body = json!({"elf": "/fw/app.elf", "bootloader": "/fw/bl.bin",
+                          "partition_table": "/fw/pt.bin", "app_partition": "ota_0"});
+        self.json(
+            Method::POST,
+            &format!("/boards/{B}/flash"),
+            token,
+            Some(body),
+        )
+        .await
+    }
+
+    fn feed(&self, bytes: &[u8]) {
+        self.fake.world().input.extend(bytes);
+    }
+}
+
+#[tokio::test]
+async fn auto_attach_claim_flash_and_auth() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    let b = d.wait_state(B, "attached").await;
+    assert_eq!(b["chip"], "esp32s3");
+    assert_eq!(b["lease"], Value::Null);
+
+    let token = d.claim("public", 600).await;
+    assert_eq!(d.board(B).await["lease"]["holder"], "agent-1");
+
+    assert_eq!(d.flash(Some(&token)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.fake.world().log, ["flash /fw/app.elf"]);
+
+    let (s, v) = d.flash(None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("unauthorized"))
+    );
+    let (s, _) = d.flash(Some("not-hex")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = d.flash(Some(&"0".repeat(32))).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy"))
+    );
+    assert_eq!(v["lease"]["holder"], "agent-1");
+
+    let reset = format!("/boards/{B}/reset");
+    assert_eq!(
+        d.call(Method::POST, &reset, Some(&token), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let lease = format!("/boards/{B}/lease");
+    assert_eq!(
+        d.call(Method::DELETE, &lease, Some(&token), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (s, v) = d.json(Method::POST, &reset, Some(&token), None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("not_held"))
+    );
+}
+
+#[tokio::test]
+async fn claim_errors_map_to_status() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let lease = format!("/boards/{B}/lease");
+    let bad_ttl = json!({"holder": "a", "purpose": "p", "read": "public", "ttl_secs": 0});
+    let (s, v) = d.json(Method::POST, &lease, None, Some(bad_ttl)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_ttl"))
+    );
+    let (s, v) = d
+        .json(
+            Method::POST,
+            "/boards/nope/lease",
+            None,
+            Some(json!({
+        "holder": "a", "purpose": "p", "read": "public", "ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("absent"))
+    );
+    let (s, v) = d
+        .json(Method::POST, &lease, None, Some(json!({"holder": 1})))
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn renew_only_extends() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let lease = format!("/boards/{B}/lease");
+    let (s, v) = d
+        .json(
+            Method::PUT,
+            &lease,
+            Some(&token),
+            Some(json!({"ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["expires_in_secs"].as_u64().unwrap() > 590);
+}
+
+#[tokio::test]
+async fn flash_refused_when_lease_nearly_expired() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 30).await;
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("lease_expiring"))
+    );
+    assert!(v["message"].as_str().unwrap().contains("renew first"));
+    assert!(d.fake.world().log.is_empty());
+}
+
+#[tokio::test]
+async fn flash_paths_must_be_absolute() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let body = json!({"elf": "app.elf", "bootloader": "/bl", "partition_table": "/pt",
+                      "app_partition": "ota_0"});
+    let (s, _) = d
+        .json(
+            Method::POST,
+            &format!("/boards/{B}/flash"),
+            Some(&token),
+            Some(body),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn failed_flash_reattaches_and_keeps_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().fail_flash = true;
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("flash state unknown"),
+        "{v}"
+    );
+    for _ in 0..300 {
+        if d.fake.world().attaches == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(d.fake.world().attaches, 2);
+    d.wait_state(B, "attached").await;
+    let reset = format!("/boards/{B}/reset");
+    assert_eq!(
+        d.call(Method::POST, &reset, Some(&token), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn replug_with_new_device_id_reattaches() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().devices[0].1 = 2;
+    for _ in 0..300 {
+        if d.fake.world().attaches == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(d.fake.world().attaches, 2);
+    d.wait_state(B, "attached").await;
+    let reset = format!("/boards/{B}/reset");
+    assert_eq!(
+        d.call(Method::POST, &reset, Some(&token), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn unplug_hides_board_and_keeps_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().devices.clear();
+    for _ in 0..300 {
+        if d.board(B).await.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(d.board(B).await.is_null());
+    let reset = format!("/boards/{B}/reset");
+    assert_eq!(
+        d.call(Method::POST, &reset, Some(&token), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let lease = format!("/boards/{B}/lease");
+    let (s, _) = d
+        .json(
+            Method::PUT,
+            &lease,
+            Some(&token),
+            Some(json!({"ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn held_and_unsupported_boards_are_listed_not_attached() {
+    let d = start(
+        &[
+            ("held", 1, Behaviour::Held),
+            ("c3", 2, Behaviour::Unsupported),
+        ],
+        true,
+    );
+    d.wait_state("held", "held_elsewhere").await;
+    let c3 = d.wait_state("c3", "unsupported").await;
+    assert_eq!(c3["chip"], "IDCODE [0x00005c25]");
+    let (s, v) = d.json(Method::POST, "/boards/c3/attach", None, None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("unsupported"))
+    );
+    let (s, v) = d
+        .json(
+            Method::POST,
+            "/boards/c3/lease",
+            None,
+            Some(json!({
+        "holder": "a", "purpose": "p", "read": "public", "ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("absent"))
+    );
+
+    // Once the other process lets go, the retry attaches it.
+    d.fake.world().devices[0].2 = Behaviour::Ok;
+    d.wait_state("held", "attached").await;
+}
+
+#[tokio::test]
+async fn manual_mode_attach_and_detach() {
+    let d = start(&[(B, 1, Behaviour::Ok)], false);
+    d.wait_state(B, "detached").await;
+    assert_eq!(d.fake.world().attaches, 0);
+    let (attach, detach) = (format!("/boards/{B}/attach"), format!("/boards/{B}/detach"));
+    assert_eq!(
+        d.call(Method::POST, &attach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(d.board(B).await["state"], "attached");
+
+    let token = d.claim("public", 600).await;
+    let (s, v) = d.json(Method::POST, &detach, None, None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy"))
+    );
+    let lease = format!("/boards/{B}/lease");
+    d.call(Method::DELETE, &lease, Some(&token), None).await;
+    assert_eq!(
+        d.call(Method::POST, &detach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // 204 means the daemon no longer holds the hardware.
+    assert_eq!(d.fake.world().log.last().unwrap(), "released");
+    assert_eq!(d.board(B).await["state"], "detached");
+    let (s, _) = d
+        .json(
+            Method::POST,
+            &lease,
+            None,
+            Some(json!({
+        "holder": "a", "purpose": "p", "read": "public", "ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn auto_mode_detach_holds_until_replug() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let detach = format!("/boards/{B}/detach");
+    assert_eq!(
+        d.call(Method::POST, &detach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.board(B).await["state"], "detached");
+    assert_eq!(d.fake.world().attaches, 1);
+    d.fake.world().devices[0].1 = 2;
+    d.wait_state(B, "attached").await;
+}
+
+#[tokio::test]
+async fn serial_read_write_and_long_poll() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let serial = format!("/boards/{B}/serial");
+
+    let (app, uri) = (d.app.clone(), format!("{serial}?since=0&wait_ms=5000"));
+    let poll = tokio::spawn(async move {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let next = resp.headers()["stellwerk-next"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (next, body)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    d.feed(b"boot ok\n");
+    let (next, body) = tokio::time::timeout(Duration::from_secs(2), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&body[..], b"boot ok\n");
+    assert_eq!(next, "8");
+
+    let (s, h, body) = d
+        .call(Method::GET, &format!("{serial}?since=8"), None, None)
+        .await;
+    assert_eq!(
+        (s, h["stellwerk-start"].as_str(), body.len()),
+        (StatusCode::OK, "8", 0)
+    );
+
+    // Writing needs the lease.
+    let mut req = Request::post(&serial);
+    req = req.header("authorization", "Bearer 00000000000000000000000000000000");
+    let resp = d
+        .app
+        .clone()
+        .oneshot(req.body(Body::from("x")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let token = d.claim("public", 600).await;
+    let req = Request::post(&serial)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from("help\n"))
+        .unwrap();
+    assert_eq!(
+        d.app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(d.fake.world().log, ["write help\n"]);
+}
+
+#[tokio::test]
+async fn private_lease_hides_and_clears_serial() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let serial = format!("/boards/{B}/serial");
+    d.feed(b"before");
+    let read_all = |token: Option<String>| {
+        let (d, serial) = (&d, &serial);
+        async move {
+            d.call(
+                Method::GET,
+                &format!("{serial}?since=0&wait_ms=500"),
+                token.as_deref(),
+                None,
+            )
+            .await
+        }
+    };
+    assert_eq!(read_all(None).await.2, b"before");
+
+    let token = d.claim("private", 600).await;
+    // The ring is cleared when the private lease starts.
+    let (s, h, body) = read_all(Some(token.clone())).await;
+    assert_eq!(
+        (s, body.len(), h["stellwerk-start"].as_str()),
+        (StatusCode::OK, 0, "6")
+    );
+    d.feed(b"secret");
+    assert_eq!(read_all(Some(token.clone())).await.2, b"secret");
+    let (s, h, _) = read_all(None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{h:?}");
+
+    // And again when it ends: nobody else sees what was sent under it.
+    let lease = format!("/boards/{B}/lease");
+    d.call(Method::DELETE, &lease, Some(&token), None).await;
+    let (s, h, body) = read_all(None).await;
+    assert_eq!(
+        (s, body.len(), h["stellwerk-start"].as_str()),
+        (StatusCode::OK, 0, "12")
+    );
+}
+
+#[test]
+fn private_ring_cleared_on_passive_expiry() {
+    use std::time::Instant;
+    use stellwerk_core::ReadPolicy;
+    let (tx, _rx) = mpsc::channel();
+    let shared = Shared::new(tx);
+    let mut st = shared.lock();
+    let t0 = Instant::now();
+    st.reg.reconcile([B]);
+    st.reg
+        .claim(
+            B,
+            "a".into(),
+            "p".into(),
+            ReadPolicy::Private,
+            Duration::from_secs(60),
+            [1; 16],
+            t0,
+        )
+        .unwrap();
+    st.lease_changed(B, t0);
+    st.ring(B, t0).push(b"secret");
+    let later = t0 + Duration::from_secs(60);
+    assert_eq!(st.ring(B, later).read(0), (6, vec![]));
+}
+
+#[test]
+fn socket_path_resolution() {
+    let env = |pairs: &'static [(&str, &str)]| {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
+    };
+    let p = crate::socket_path(
+        env(&[("STELLWERK_SOCKET", "/s.sock"), ("TMPDIR", "/t")]),
+        true,
+    );
+    assert_eq!(p.unwrap(), std::path::Path::new("/s.sock"));
+    let p = crate::socket_path(env(&[("TMPDIR", "/t/")]), true);
+    assert_eq!(p.unwrap(), std::path::Path::new("/t/stellwerk.sock"));
+    let p = crate::socket_path(env(&[("XDG_RUNTIME_DIR", "/run/user/1")]), false);
+    assert_eq!(
+        p.unwrap(),
+        std::path::Path::new("/run/user/1/stellwerk.sock")
+    );
+    assert!(crate::socket_path(env(&[("TMPDIR", "/t")]), false).is_err());
+}
+
+#[test]
+fn stale_socket_removed_live_one_kept() {
+    let dir = std::env::temp_dir().join(format!("stellwerkd-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.sock");
+    let _ = std::fs::remove_file(&path);
+    assert!(crate::remove_stale_socket(&path).is_ok());
+
+    let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert!(crate::remove_stale_socket(&path).is_err());
+    assert!(path.exists());
+    drop(live); // the file stays, nothing listens: stale
+    assert!(crate::remove_stale_socket(&path).is_ok());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_ends_long_poll_and_refuses_new_commands() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let (app, uri) = (d.app.clone(), format!("/boards/{B}/serial?wait_ms=20000"));
+    let poll = tokio::spawn(async move {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        app.oneshot(req).await.unwrap().status()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    d.shared.shutdown.send_replace(true);
+    let status = tokio::time::timeout(Duration::from_secs(2), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("shutting_down"))
+    );
+}
