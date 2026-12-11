@@ -3,8 +3,9 @@
 //! ESP32-S3 with built-in USB-Serial-JTAG only. The daemon reaches the hardware through
 //! [`scan`] and [`Esp32Board::attach`].
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
@@ -102,6 +103,8 @@ impl Esp32Board {
     /// Attach the device with id `id`: claim its JTAG interface, check by IDCODE that it
     /// is an ESP32-S3, then open its CDC port, waiting up to `cdc_wait` for the tty to
     /// appear. Nothing here halts or resets the CPU; the IDCODE read only clocks the TAP.
+    /// It runs once per plug: retries while another process holds the CDC port only
+    /// claim and release the JTAG interface, with no JTAG traffic.
     pub fn attach(
         id: nusb::DeviceId,
         cdc_wait: Duration,
@@ -127,16 +130,23 @@ impl Esp32Board {
             Err(e) => return Err(e.into()),
         };
 
-        let idcodes = read_idcodes(&device, &jtag)?;
-        if idcodes.is_empty() {
-            return Err("JTAG scan found no IDCODE".into());
-        }
-        if !idcodes.contains(&ESP32S3_IDCODE) {
-            let found: Vec<_> = idcodes.iter().map(|c| format!("{c:#010x}")).collect();
-            return Err(AttachError::Unsupported(format!(
-                "IDCODE [{}]",
-                found.join(", ")
-            )));
+        // Plugs whose IDCODE scan found an ESP32-S3. A replug gets a new DeviceId.
+        static S3_PLUGS: Mutex<Option<HashSet<nusb::DeviceId>>> = Mutex::new(None);
+        let known = |s: &mut Option<HashSet<_>>| s.get_or_insert_default().contains(&id);
+        if !known(&mut S3_PLUGS.lock().unwrap_or_else(|e| e.into_inner())) {
+            let idcodes = read_idcodes(&device, &jtag)?;
+            if idcodes.is_empty() {
+                return Err("JTAG scan found no IDCODE".into());
+            }
+            if !idcodes.contains(&ESP32S3_IDCODE) {
+                let found: Vec<_> = idcodes.iter().map(|c| format!("{c:#010x}")).collect();
+                return Err(AttachError::Unsupported(format!(
+                    "IDCODE [{}]",
+                    found.join(", ")
+                )));
+            }
+            let mut plugs = S3_PLUGS.lock().unwrap_or_else(|e| e.into_inner());
+            plugs.get_or_insert_default().insert(id);
         }
 
         let deadline = Instant::now() + cdc_wait;
@@ -168,6 +178,11 @@ impl Esp32Board {
         let esp = EspUsbJtag::from_interface(&self.device, self.jtag.clone())?;
         let mut session = Probe::new(esp).attach(self.chip.as_str(), Permissions::default())?;
         f(&mut session)
+    }
+
+    /// Drop CDC input the OS has buffered but nobody has read yet.
+    pub fn clear_input(&mut self) -> std::io::Result<()> {
+        Ok(self.cdc.clear(serialport::ClearBuffer::Input)?)
     }
 
     pub fn reset(&mut self) -> Result<()> {
