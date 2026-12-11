@@ -442,6 +442,7 @@ fn board_thread(
     generation: u64,
 ) {
     let mut buf = vec![0u8; 4096];
+    let mut last_epoch = None;
     let error = loop {
         match inbox.try_recv() {
             Ok(Msg::Cmd(cmd)) => match run(id, &mut *board, cmd, shared) {
@@ -456,6 +457,14 @@ fn board_thread(
             let now = Instant::now();
             st.ring(id, now).epoch
         };
+        // The ring was cleared (a private lease started or ended): bytes still in the
+        // tty buffer belong to the old lease, so drop them too.
+        if last_epoch.is_some_and(|e| e != epoch)
+            && let Err(e) = board.clear_input()
+        {
+            break format!("serial clear: {e}");
+        }
+        last_epoch = Some(epoch);
         match board.read(&mut buf) {
             Ok(0) => break "serial port closed".into(),
             Ok(n) => {

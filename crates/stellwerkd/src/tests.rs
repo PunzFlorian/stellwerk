@@ -113,6 +113,13 @@ impl Board for FakeBoard {
         self.0.world().log.push(format!("write {text}"));
         Ok(())
     }
+
+    fn clear_input(&mut self) -> io::Result<()> {
+        let mut w = self.0.world();
+        w.input.clear();
+        w.log.push("clear input".into());
+        Ok(())
+    }
 }
 
 struct Daemon {
@@ -642,6 +649,21 @@ async fn private_lease_hides_and_clears_serial() {
         (s, body.len(), h["stellwerk-start"].as_str()),
         (StatusCode::OK, 0, "12")
     );
+    // The tty input buffer is flushed on both changes, so leftovers do not leak.
+    for _ in 0..200 {
+        if d.fake
+            .world()
+            .log
+            .iter()
+            .filter(|l| *l == "clear input")
+            .count()
+            == 2
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("tty input not flushed twice: {:?}", d.fake.world().log);
 }
 
 #[test]

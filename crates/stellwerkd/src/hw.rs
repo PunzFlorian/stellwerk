@@ -13,6 +13,8 @@ pub trait Board: Send {
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Drop serial input the OS has buffered but the daemon has not read yet.
+    fn clear_input(&mut self) -> io::Result<()>;
 }
 
 pub trait Hw: Send + 'static {
@@ -56,5 +58,9 @@ impl Board for Esp32Board {
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         self.cdc.write_all(data)?;
         self.cdc.flush()
+    }
+
+    fn clear_input(&mut self) -> io::Result<()> {
+        Esp32Board::clear_input(self)
     }
 }
