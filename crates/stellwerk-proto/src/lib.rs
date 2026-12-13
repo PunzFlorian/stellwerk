@@ -44,6 +44,8 @@ pub enum BoardState {
     /// Connected, not held by the daemon: manual mode, a detach, or an attach that
     /// failed and is retried.
     Detached,
+    /// Unplugged, but its lease is still live.
+    Absent,
 }
 
 /// A connected board.

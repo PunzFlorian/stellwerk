@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use stellwerk_proto::{ClaimRequest, ReadPolicy};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::client::{Client, Error};
@@ -12,14 +13,17 @@ use crate::lease;
 const WAIT_MS: u64 = 20_000;
 
 /// With `token`, use that lease and leave it as it is on exit. Without, claim one with
-/// `claim` (TTL [`lease::TTL_SECS`]) and release it on exit. A board
-/// busy under a public lease is tailed read-only. Ends on Ctrl-C or stdin EOF.
+/// `claim` (TTL [`lease::TTL_SECS`]) and release it on exit. A board busy under a
+/// public lease is tailed read-only. Shows output from now on, not what was buffered.
+/// Ends on Ctrl-C or SIGTERM; stdin EOF only stops sending, so `stw monitor B > log &`
+/// keeps logging.
 pub async fn run(
     c: &Client,
     id: &str,
     token: Option<String>,
     claim: ClaimRequest,
-) -> Result<(), Error> {
+) -> crate::Result<()> {
+    let mut term = signal(SignalKind::terminate())?;
     let (token, owned) = match token {
         Some(t) => (Some(t), false),
         None => match c.claim(id, &claim).await {
@@ -33,7 +37,7 @@ pub async fn run(
                 eprintln!("stw: {}; tailing read-only", b.message);
                 (None, false)
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         },
     };
 
@@ -56,7 +60,10 @@ pub async fn run(
     };
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(renew, ctrl_c);
-    let mut since = 0;
+    // u64::MAX is clamped to the end of the buffer: the first read, without waiting,
+    // only learns where output ends now.
+    let mut since = u64::MAX;
+    let mut stdin_open = true;
     let mut lost = false;
     let result = loop {
         tokio::select! {
@@ -65,8 +72,9 @@ pub async fn run(
                 break Err(e);
             }
             _ = &mut ctrl_c => break Ok(()),
-            line = lines.recv() => match (line, &token) {
-                (None, _) => break Ok(()),
+            _ = term.recv() => break Ok(()),
+            line = lines.recv(), if stdin_open => match (line, &token) {
+                (None, _) => stdin_open = false,
                 (Some(l), Some(t)) => {
                     if let Err(e) = c.write_serial(id, t, format!("{l}\n").into_bytes()).await {
                         break Err(e);
@@ -74,7 +82,12 @@ pub async fn run(
                 }
                 (Some(_), None) => eprintln!("stw: read-only, no lease: input not sent"),
             },
-            r = c.read_serial(id, token.as_deref(), since, WAIT_MS) => match r {
+            r = c.read_serial(
+                id,
+                token.as_deref(),
+                since,
+                if since == u64::MAX { 0 } else { WAIT_MS },
+            ) => match r {
                 Ok(s) => {
                     let mut out = std::io::stdout().lock();
                     if out.write_all(&s.data).and_then(|()| out.flush()).is_err() {
@@ -93,5 +106,5 @@ pub async fn run(
     {
         eprintln!("stw: release: {e}");
     }
-    result
+    Ok(result?)
 }

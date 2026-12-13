@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use stellwerk_proto::{self as proto, ErrorBody, LeaseInfo, ReadPolicy};
 
 use crate::client::{Client, Error, Serial};
-use crate::{Args, absolute, lease, parse_ttl};
+use crate::{Args, absolute, board_table, lease, parse_ttl};
 
 #[test]
 fn durations() {
@@ -54,6 +54,38 @@ fn args_mix_flags_and_positionals() {
     assert!(a.need("partitions").is_err());
     assert!(Args::parse(vec!["--token".into()]).is_err());
     assert!(Args::parse(vec!["--nope".into(), "x".into()]).is_err());
+}
+
+#[test]
+fn discover_columns_align() {
+    let board = |id: &str, chip: Option<&str>, state, lease| proto::Board {
+        id: id.into(),
+        chip: chip.map(Into::into),
+        state,
+        lease,
+    };
+    let table = board_table(&[
+        board(
+            ID,
+            Some("esp32s3"),
+            proto::BoardState::Attached,
+            Some(lease_info("bob")),
+        ),
+        board(
+            "AA:02",
+            Some("IDCODE [0x5c25]"),
+            proto::BoardState::Unsupported,
+            None,
+        ),
+        board("AA:03", None, proto::BoardState::Absent, None),
+    ]);
+    assert_eq!(
+        table,
+        "80:B5:4E:E9:98:74  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
+         AA:02              IDCODE [0x5c25]  unsupported  -\n\
+         AA:03              -                absent       -\n"
+    );
+    assert_eq!(board_table(&[]), "");
 }
 
 const ID: &str = "80:B5:4E:E9:98:74";

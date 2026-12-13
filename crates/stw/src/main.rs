@@ -63,9 +63,7 @@ async fn run(args: Vec<String>) -> Result<()> {
     let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
     match pos[..] {
         ["discover"] => {
-            for b in c.boards().await? {
-                println!("{}", board_line(&b));
-            }
+            print!("{}", board_table(&c.boards().await?));
         }
         ["attach", id] => c.attach(id).await?,
         ["detach", id] => c.detach(id).await?,
@@ -172,12 +170,23 @@ fn absolute(p: &str) -> Result<PathBuf> {
     Ok(std::path::absolute(Path::new(p))?)
 }
 
-fn board_line(b: &proto::Board) -> String {
+/// One line per board: id, chip, state, lease, in aligned columns.
+fn board_table(boards: &[proto::Board]) -> String {
+    let rows: Vec<[String; 4]> = boards.iter().map(board_row).collect();
+    let width = |i: usize| rows.iter().map(|r| r[i].len()).max().unwrap_or(0);
+    let (w0, w1, w2) = (width(0), width(1), width(2));
+    rows.iter()
+        .map(|[id, chip, state, lease]| format!("{id:w0$}  {chip:w1$}  {state:w2$}  {lease}\n"))
+        .collect()
+}
+
+fn board_row(b: &proto::Board) -> [String; 4] {
     let state = match b.state {
         proto::BoardState::Attached => "attached",
         proto::BoardState::HeldElsewhere => "held_elsewhere",
         proto::BoardState::Unsupported => "unsupported",
         proto::BoardState::Detached => "detached",
+        proto::BoardState::Absent => "absent",
     };
     let lease = match &b.lease {
         Some(l) => format!(
@@ -192,6 +201,6 @@ fn board_line(b: &proto::Board) -> String {
         ),
         None => "-".into(),
     };
-    let chip = b.chip.as_deref().unwrap_or("-");
-    format!("{}  {chip}  {state}  {lease}", b.id)
+    let chip = b.chip.clone().unwrap_or_else(|| "-".into());
+    [b.id.clone(), chip, state.into(), lease]
 }
