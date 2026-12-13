@@ -752,3 +752,23 @@ async fn shutdown_ends_long_poll_and_refuses_new_commands() {
         (StatusCode::SERVICE_UNAVAILABLE, Some("shutting_down"))
     );
 }
+
+#[tokio::test]
+async fn claim_read_defaults_to_public() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let body = json!({"holder": "agent-1", "purpose": "test", "ttl_secs": 60});
+    let (s, v) = d
+        .json(
+            Method::POST,
+            &format!("/boards/{B}/lease"),
+            None,
+            Some(body),
+        )
+        .await;
+    assert_eq!(
+        (s, &v["lease"]["read"]),
+        (StatusCode::OK, &json!("public")),
+        "{v}"
+    );
+}
