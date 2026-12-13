@@ -1,0 +1,185 @@
+//! One async function per stellwerkd endpoint, over the daemon's Unix socket.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use reqwest::{RequestBuilder, Response, Url};
+use stellwerk_proto as proto;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The daemon answered with an error. Bodies that are not `{code, message, lease?}`
+    /// get the code `http`.
+    Api(proto::ErrorBody),
+    /// The request did not complete: no daemon on the socket, or a broken connection.
+    Http(reqwest::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Api(b) => f.write_str(&b.message),
+            Error::Http(e) => {
+                write!(f, "stellwerkd: {e}")?;
+                let mut source = std::error::Error::source(e);
+                while let Some(s) = source {
+                    write!(f, ": {s}")?;
+                    source = s.source();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Serial output from one read.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Serial {
+    /// Offset of the first byte of `data`.
+    pub start: u64,
+    /// The `since` for the next read.
+    pub next: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+}
+
+impl Client {
+    /// No request timeout: a flash and a serial long-poll take long.
+    pub fn new(socket: PathBuf) -> Result<Self> {
+        let http = reqwest::Client::builder().unix_socket(socket).build()?;
+        Ok(Self { http })
+    }
+
+    pub async fn boards(&self) -> Result<Vec<proto::Board>> {
+        let url = Url::parse("http://stellwerk/boards").expect("static url");
+        Ok(send(self.http.get(url)).await?.json().await?)
+    }
+
+    pub async fn attach(&self, id: &str) -> Result<()> {
+        send(self.http.post(url(id, "attach"))).await.map(drop)
+    }
+
+    pub async fn detach(&self, id: &str) -> Result<()> {
+        send(self.http.post(url(id, "detach"))).await.map(drop)
+    }
+
+    pub async fn claim(&self, id: &str, req: &proto::ClaimRequest) -> Result<proto::ClaimResponse> {
+        let r = self.http.post(url(id, "lease")).json(req);
+        Ok(send(r).await?.json().await?)
+    }
+
+    pub async fn renew(&self, id: &str, token: &str, ttl_secs: u64) -> Result<proto::LeaseInfo> {
+        let r = self.http.put(url(id, "lease")).bearer_auth(token);
+        let r = r.json(&proto::RenewRequest { ttl_secs });
+        Ok(send(r).await?.json().await?)
+    }
+
+    pub async fn release(&self, id: &str, token: &str) -> Result<()> {
+        let r = self.http.delete(url(id, "lease")).bearer_auth(token);
+        send(r).await.map(drop)
+    }
+
+    /// The request's paths must be absolute.
+    pub async fn flash(&self, id: &str, token: &str, req: &proto::FlashRequest) -> Result<()> {
+        let r = self
+            .http
+            .post(url(id, "flash"))
+            .bearer_auth(token)
+            .json(req);
+        send(r).await.map(drop)
+    }
+
+    pub async fn reset(&self, id: &str, token: &str) -> Result<()> {
+        let r = self.http.post(url(id, "reset")).bearer_auth(token);
+        send(r).await.map(drop)
+    }
+
+    /// Serial output from offset `since`, waiting up to `wait_ms` (the daemon caps it
+    /// at 25 s) if there is none yet. A token is needed only under a private lease.
+    pub async fn read_serial(
+        &self,
+        id: &str,
+        token: Option<&str>,
+        since: u64,
+        wait_ms: u64,
+    ) -> Result<Serial> {
+        let mut u = url(id, "serial");
+        u.set_query(Some(&format!("since={since}&wait_ms={wait_ms}")));
+        let mut r = self.http.get(u);
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        let resp = send(r).await?;
+        let header = |name| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| generic(format!("serial read: missing header {name}")))
+        };
+        let (start, next) = (
+            header(proto::SERIAL_START_HEADER)?,
+            header(proto::SERIAL_NEXT_HEADER)?,
+        );
+        let data = resp.bytes().await?.to_vec();
+        Ok(Serial { start, next, data })
+    }
+
+    pub async fn write_serial(&self, id: &str, token: &str, data: Vec<u8>) -> Result<()> {
+        let r = self
+            .http
+            .post(url(id, "serial"))
+            .bearer_auth(token)
+            .body(data);
+        send(r).await.map(drop)
+    }
+}
+
+/// `/boards/{id}/{tail}`, with `id` percent-encoded as one path segment.
+fn url(id: &str, tail: &str) -> Url {
+    let mut u = Url::parse("http://stellwerk").expect("static url");
+    u.path_segments_mut()
+        .expect("http url has a path")
+        .extend(["boards", id, tail]);
+    u
+}
+
+/// Send `req`; turn a non-success answer into [`Error::Api`].
+async fn send(req: RequestBuilder) -> Result<Response> {
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.bytes().await?;
+    Err(serde_json::from_slice(&body)
+        .map(Error::Api)
+        .unwrap_or_else(|_| {
+            generic(format!(
+                "stellwerkd answered {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            ))
+        }))
+}
+
+fn generic(message: String) -> Error {
+    Error::Api(proto::ErrorBody {
+        code: "http".into(),
+        message,
+        lease: None,
+    })
+}

@@ -43,7 +43,7 @@ fn start() -> Result<()> {
     // The socket must never exist with wider permissions, not even between bind and chmod.
     // SAFETY: umask only sets the process file mode mask.
     unsafe { libc::umask(0o077) };
-    let path = socket_path(|k| std::env::var_os(k), cfg!(target_os = "macos"))?;
+    let path = stellwerk_proto::socket_path(|k| std::env::var_os(k), cfg!(target_os = "macos"))?;
     remove_stale_socket(&path)?;
     tokio::runtime::Runtime::new()?.block_on(run(path, auto))
 }
@@ -96,17 +96,6 @@ fn watch_usb(events: mpsc::Sender<Event>) {
             }
         }
     });
-}
-
-fn socket_path(var: impl Fn(&str) -> Option<std::ffi::OsString>, macos: bool) -> Result<PathBuf> {
-    if let Some(p) = var("STELLWERK_SOCKET").filter(|p| !p.is_empty()) {
-        return Ok(p.into());
-    }
-    let dir = if macos { "TMPDIR" } else { "XDG_RUNTIME_DIR" };
-    match var(dir).filter(|d| !d.is_empty()) {
-        Some(d) => Ok(Path::new(&d).join("stellwerk.sock")),
-        None => Err(format!("set STELLWERK_SOCKET or {dir}").into()),
-    }
 }
 
 /// Remove a socket file left by a dead daemon. Only a refused connect proves it is dead;

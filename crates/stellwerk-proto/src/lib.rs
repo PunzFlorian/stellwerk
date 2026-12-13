@@ -3,7 +3,8 @@
 //! Durations are whole seconds. A token is 32 lowercase hex characters, sent as
 //! `Authorization: Bearer <token>`.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -94,4 +95,40 @@ pub struct ErrorBody {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseInfo>,
+}
+
+/// The API socket: `$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
+/// `$XDG_RUNTIME_DIR` (elsewhere). `var` reads an environment variable.
+pub fn socket_path(var: impl Fn(&str) -> Option<OsString>, macos: bool) -> Result<PathBuf, String> {
+    if let Some(p) = var("STELLWERK_SOCKET").filter(|p| !p.is_empty()) {
+        return Ok(p.into());
+    }
+    let dir = if macos { "TMPDIR" } else { "XDG_RUNTIME_DIR" };
+    match var(dir).filter(|d| !d.is_empty()) {
+        Some(d) => Ok(Path::new(&d).join("stellwerk.sock")),
+        None => Err(format!("set STELLWERK_SOCKET or {dir}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn socket_path_resolution() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
+        };
+        let p = super::socket_path(
+            env(&[("STELLWERK_SOCKET", "/s.sock"), ("TMPDIR", "/t")]),
+            true,
+        );
+        assert_eq!(p.unwrap(), std::path::Path::new("/s.sock"));
+        let p = super::socket_path(env(&[("TMPDIR", "/t/")]), true);
+        assert_eq!(p.unwrap(), std::path::Path::new("/t/stellwerk.sock"));
+        let p = super::socket_path(env(&[("XDG_RUNTIME_DIR", "/run/user/1")]), false);
+        assert_eq!(
+            p.unwrap(),
+            std::path::Path::new("/run/user/1/stellwerk.sock")
+        );
+        assert!(super::socket_path(env(&[("TMPDIR", "/t")]), false).is_err());
+    }
 }

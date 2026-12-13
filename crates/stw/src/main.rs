@@ -1,3 +1,197 @@
 //! stw: CLI client for stellwerkd, and `stw mcp` (MCP server over stdio).
+//!
+//! A board is named by its USB serial, as `stw discover` lists it.
 
-fn main() {}
+mod client;
+mod lease;
+mod monitor;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use stellwerk_proto::{self as proto, ClaimRequest, FlashRequest, ReadPolicy};
+
+use client::Client;
+
+const USAGE: &str = "usage:
+  stw discover
+  stw attach <board>
+  stw detach <board>
+  stw claim <board> [--ttl 10m] [--purpose <text>] [--private] [--holder <name>]
+  stw renew <board> --token <t> [--ttl 10m]
+  stw release <board> --token <t>
+  stw flash <board> --token <t> <elf> --bootloader <bin> --partitions <csv> --app-partition <name>
+  stw reset <board> --token <t>
+  stw monitor <board> [--token <t>] [--private] [--purpose <text>] [--holder <name>]
+
+<board> is the USB serial from `stw discover`. Durations: Ns or Nm, at most 10m.
+claim prints the token. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
+$TMPDIR (macOS) or $XDG_RUNTIME_DIR.";
+
+/// Flags that take a value; `--private` is the only switch.
+const VALUE_FLAGS: &[&str] = &[
+    "token",
+    "ttl",
+    "purpose",
+    "holder",
+    "bootloader",
+    "partitions",
+    "app-partition",
+];
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(std::env::args().skip(1).collect()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("stw: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
+    let mut a = Args::parse(args)?;
+    let socket = proto::socket_path(|k| std::env::var_os(k), cfg!(target_os = "macos"))?;
+    let c = Client::new(socket)?;
+    let pos = std::mem::take(&mut a.pos);
+    let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
+    match pos[..] {
+        ["discover"] => {
+            for b in c.boards().await? {
+                println!("{}", board_line(&b));
+            }
+        }
+        ["attach", id] => c.attach(id).await?,
+        ["detach", id] => c.detach(id).await?,
+        ["claim", id] => {
+            let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
+            println!("{}", c.claim(id, &a.claim("stw claim", ttl)).await?.token);
+        }
+        ["renew", id] => {
+            let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
+            let l = c.renew(id, &a.need("token")?, ttl).await?;
+            println!("expires in {}s", l.expires_in_secs);
+        }
+        ["release", id] => c.release(id, &a.need("token")?).await?,
+        ["flash", id, elf] => {
+            let req = FlashRequest {
+                elf: absolute(elf)?,
+                bootloader: absolute(&a.need("bootloader")?)?,
+                partition_table: absolute(&a.need("partitions")?)?,
+                app_partition: a.need("app-partition")?,
+            };
+            c.flash(id, &a.need("token")?, &req).await?
+        }
+        ["reset", id] => c.reset(id, &a.need("token")?).await?,
+        ["monitor", id] => {
+            let token = a.get("token");
+            monitor::run(&c, id, token, a.claim("stw monitor", lease::TTL_SECS)).await?
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+/// Command line split into positionals and `--flag value` pairs, in any order.
+struct Args {
+    pos: Vec<String>,
+    flags: HashMap<String, String>,
+    private: bool,
+}
+
+impl Args {
+    fn parse(args: Vec<String>) -> Result<Self> {
+        let mut a = Args {
+            pos: vec![],
+            flags: HashMap::new(),
+            private: false,
+        };
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            match arg.strip_prefix("--") {
+                Some("private") => a.private = true,
+                Some(f) if VALUE_FLAGS.contains(&f) => {
+                    let v = it.next().ok_or_else(|| format!("--{f} needs a value"))?;
+                    a.flags.insert(f.to_owned(), v);
+                }
+                Some(_) => return Err(USAGE.into()),
+                None => a.pos.push(arg),
+            }
+        }
+        Ok(a)
+    }
+
+    fn get(&mut self, flag: &str) -> Option<String> {
+        self.flags.remove(flag)
+    }
+
+    fn need(&mut self, flag: &str) -> Result<String> {
+        self.get(flag)
+            .ok_or_else(|| format!("--{flag} is required").into())
+    }
+
+    /// Holder: `--holder`, else `$USER`. Purpose: `--purpose`, else the command.
+    fn claim(&mut self, command: &str, ttl_secs: u64) -> ClaimRequest {
+        ClaimRequest {
+            holder: self
+                .get("holder")
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_else(|| "unknown".into()),
+            purpose: self.get("purpose").unwrap_or_else(|| command.into()),
+            read: if self.private {
+                ReadPolicy::Private
+            } else {
+                ReadPolicy::Public
+            },
+            ttl_secs,
+        }
+    }
+}
+
+/// `Ns` or `Nm` as seconds. Range checks are the daemon's.
+fn parse_ttl(s: &str) -> Result<u64> {
+    let (n, unit) = match s.strip_suffix('s') {
+        Some(n) => (n, 1),
+        None => (s.strip_suffix('m').unwrap_or("-"), 60),
+    };
+    n.parse::<u64>()
+        .ok()
+        .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("bad duration {s:?}: want Ns or Nm").into())
+}
+
+/// The daemon runs in another working directory, so relative paths are resolved here.
+fn absolute(p: &str) -> Result<PathBuf> {
+    Ok(std::path::absolute(Path::new(p))?)
+}
+
+fn board_line(b: &proto::Board) -> String {
+    let state = match b.state {
+        proto::BoardState::Attached => "attached",
+        proto::BoardState::HeldElsewhere => "held_elsewhere",
+        proto::BoardState::Unsupported => "unsupported",
+        proto::BoardState::Detached => "detached",
+    };
+    let lease = match &b.lease {
+        Some(l) => format!(
+            "held by {} ({}, {} read, expires in {}s)",
+            l.holder,
+            l.purpose,
+            match l.read {
+                ReadPolicy::Public => "public",
+                ReadPolicy::Private => "private",
+            },
+            l.expires_in_secs
+        ),
+        None => "-".into(),
+    };
+    let chip = b.chip.as_deref().unwrap_or("-");
+    format!("{}  {chip}  {state}  {lease}", b.id)
+}

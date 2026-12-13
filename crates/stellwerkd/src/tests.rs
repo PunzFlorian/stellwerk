@@ -693,26 +693,6 @@ fn private_ring_cleared_on_passive_expiry() {
 }
 
 #[test]
-fn socket_path_resolution() {
-    let env = |pairs: &'static [(&str, &str)]| {
-        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
-    };
-    let p = crate::socket_path(
-        env(&[("STELLWERK_SOCKET", "/s.sock"), ("TMPDIR", "/t")]),
-        true,
-    );
-    assert_eq!(p.unwrap(), std::path::Path::new("/s.sock"));
-    let p = crate::socket_path(env(&[("TMPDIR", "/t/")]), true);
-    assert_eq!(p.unwrap(), std::path::Path::new("/t/stellwerk.sock"));
-    let p = crate::socket_path(env(&[("XDG_RUNTIME_DIR", "/run/user/1")]), false);
-    assert_eq!(
-        p.unwrap(),
-        std::path::Path::new("/run/user/1/stellwerk.sock")
-    );
-    assert!(crate::socket_path(env(&[("TMPDIR", "/t")]), false).is_err());
-}
-
-#[test]
 fn stale_socket_removed_live_one_kept() {
     let dir = std::env::temp_dir().join(format!("stellwerkd-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

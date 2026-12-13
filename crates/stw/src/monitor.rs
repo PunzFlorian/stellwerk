@@ -1,0 +1,97 @@
+//! `stw monitor`: tail a board's serial output, send stdin lines to it.
+
+use std::io::Write;
+
+use stellwerk_proto::{ClaimRequest, ReadPolicy};
+use tokio::sync::mpsc;
+
+use crate::client::{Client, Error};
+use crate::lease;
+
+/// How long one serial read waits for output; below the daemon's 25 s cap.
+const WAIT_MS: u64 = 20_000;
+
+/// With `token`, use that lease and leave it as it is on exit. Without, claim one with
+/// `claim` (TTL [`lease::TTL_SECS`]) and release it on exit. A board
+/// busy under a public lease is tailed read-only. Ends on Ctrl-C or stdin EOF.
+pub async fn run(
+    c: &Client,
+    id: &str,
+    token: Option<String>,
+    claim: ClaimRequest,
+) -> Result<(), Error> {
+    let (token, owned) = match token {
+        Some(t) => (Some(t), false),
+        None => match c.claim(id, &claim).await {
+            Ok(r) => (Some(r.token), true),
+            Err(Error::Api(b))
+                if b.code == "busy"
+                    && b.lease
+                        .as_ref()
+                        .is_some_and(|l| l.read == ReadPolicy::Public) =>
+            {
+                eprintln!("stw: {}; tailing read-only", b.message);
+                (None, false)
+            }
+            Err(e) => return Err(e),
+        },
+    };
+
+    // A plain thread: a tokio stdin read would hold up runtime shutdown until Enter.
+    let (tx, mut lines) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let renew = async {
+        match &token {
+            Some(t) => lease::keep(c, id, t).await,
+            None => std::future::pending().await,
+        }
+    };
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(renew, ctrl_c);
+    let mut since = 0;
+    let mut lost = false;
+    let result = loop {
+        tokio::select! {
+            e = &mut renew => {
+                lost = true;
+                break Err(e);
+            }
+            _ = &mut ctrl_c => break Ok(()),
+            line = lines.recv() => match (line, &token) {
+                (None, _) => break Ok(()),
+                (Some(l), Some(t)) => {
+                    if let Err(e) = c.write_serial(id, t, format!("{l}\n").into_bytes()).await {
+                        break Err(e);
+                    }
+                }
+                (Some(_), None) => eprintln!("stw: read-only, no lease: input not sent"),
+            },
+            r = c.read_serial(id, token.as_deref(), since, WAIT_MS) => match r {
+                Ok(s) => {
+                    let mut out = std::io::stdout().lock();
+                    if out.write_all(&s.data).and_then(|()| out.flush()).is_err() {
+                        break Ok(()); // stdout closed, as by `stw monitor | head`
+                    }
+                    since = s.next;
+                }
+                Err(e) => break Err(e),
+            },
+        }
+    };
+    if owned
+        && !lost
+        && let Some(t) = &token
+        && let Err(e) = c.release(id, t).await
+    {
+        eprintln!("stw: release: {e}");
+    }
+    result
+}
