@@ -11,6 +11,5 @@ stellwerk-proto = { path = "../stellwerk-proto" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-serde = { version = "1", features = ["derive"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["net"] }

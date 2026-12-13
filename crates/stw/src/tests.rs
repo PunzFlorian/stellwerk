@@ -144,13 +144,31 @@ fn fake() -> Router {
             }),
         )
         .route(
-            "/boards/{id}/flash",
-            post(|Json(req): Json<proto::FlashRequest>| async move {
-                match req.elf.is_absolute() && req.app_partition == "factory" {
+            "/boards/{id}/detach",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/boards/{id}/reset",
+            post(|h: HeaderMap| async move {
+                match authed(&h) {
                     true => StatusCode::NO_CONTENT.into_response(),
-                    false => err(StatusCode::BAD_REQUEST, "bad_request", None),
+                    false => err(StatusCode::FORBIDDEN, "not_held", None),
                 }
             }),
+        )
+        .route(
+            "/boards/{id}/flash",
+            post(
+                |h: HeaderMap, Json(req): Json<proto::FlashRequest>| async move {
+                    if !authed(&h) {
+                        err(StatusCode::FORBIDDEN, "not_held", None)
+                    } else if req.elf.is_absolute() && req.app_partition == "factory" {
+                        StatusCode::NO_CONTENT.into_response()
+                    } else {
+                        err(StatusCode::BAD_REQUEST, "bad_request", None)
+                    }
+                },
+            ),
         )
         .route(
             "/boards/{id}/serial",
@@ -201,6 +219,7 @@ async fn client_against_fake_daemon() {
     assert_eq!(boards[0].lease.as_ref().unwrap().holder, "bob");
 
     c.attach(ID).await.unwrap();
+    c.detach(ID).await.unwrap();
     assert_eq!(api(c.attach("nope").await.unwrap_err()).code, "absent");
     let plain = api(c.attach("plain").await.unwrap_err());
     assert_eq!(plain.code, "http");
@@ -234,6 +253,12 @@ async fn client_against_fake_daemon() {
         app_partition: "factory".into(),
     };
     c.flash(ID, TOKEN, &flash).await.unwrap();
+    assert_eq!(
+        api(c.flash(ID, "bad", &flash).await.unwrap_err()).code,
+        "not_held"
+    );
+    c.reset(ID, TOKEN).await.unwrap();
+    assert_eq!(api(c.reset(ID, "bad").await.unwrap_err()).code, "not_held");
 
     let s = c.read_serial(ID, None, 7, 100).await.unwrap();
     let body = b"query since=7&wait_ms=100".to_vec();
