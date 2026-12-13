@@ -277,8 +277,12 @@ impl<H: Hw> Discovery<H> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
+            let was_held = matches!(self.devs[&id].kind, Kind::Waiting { held: true, .. });
             if let Err(e) = self.try_attach(&id) {
-                eprintln!("attach {id}: {}", e.message);
+                // Log "held by another process" once, not on every retry.
+                if !(was_held && e.code == "held_elsewhere") {
+                    eprintln!("attach {id}: {}", e.message);
+                }
             }
         }
     }

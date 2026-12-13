@@ -100,11 +100,11 @@ pub fn parse_idcodes(bits: &[bool]) -> Vec<u32> {
 }
 
 impl Esp32Board {
-    /// Attach the device with id `id`: claim its JTAG interface, check by IDCODE that it
-    /// is an ESP32-S3, then open its CDC port, waiting up to `cdc_wait` for the tty to
-    /// appear. Nothing here halts or resets the CPU; the IDCODE read only clocks the TAP.
-    /// It runs once per plug: retries while another process holds the CDC port only
-    /// claim and release the JTAG interface, with no JTAG traffic.
+    /// Attach the device with id `id`: claim its JTAG interface, open its CDC port,
+    /// waiting up to `cdc_wait` for the tty to appear, then check by IDCODE that it is an
+    /// ESP32-S3. A device that is not keeps its CDC port open only for that check.
+    /// Nothing here halts or resets the CPU; the IDCODE read only clocks the TAP. It runs
+    /// once per plug, and not at all while another process holds the CDC port.
     pub fn attach(
         id: nusb::DeviceId,
         cdc_wait: Duration,
@@ -130,6 +130,21 @@ impl Esp32Board {
             Err(e) => return Err(e.into()),
         };
 
+        // The CDC port opens before the IDCODE read: after probe-rs reads the JTAG
+        // capability descriptor, the macOS CDC driver's next control request waits ~2 s.
+        let deadline = Instant::now() + cdc_wait;
+        let (cdc, cdc_path) = loop {
+            match open_cdc(&serial) {
+                Ok(found) => break found,
+                // EBUSY or a held flock: another process has the port.
+                Err(e) if e.kind() == serialport::ErrorKind::NoDevice => {
+                    return Err(AttachError::HeldElsewhere);
+                }
+                Err(e) if Instant::now() >= deadline => return Err(e.into()),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+
         // Plugs whose IDCODE scan found an ESP32-S3. A replug gets a new DeviceId.
         static S3_PLUGS: Mutex<Option<HashSet<nusb::DeviceId>>> = Mutex::new(None);
         let known = |s: &mut Option<HashSet<_>>| s.get_or_insert_default().contains(&id);
@@ -148,19 +163,6 @@ impl Esp32Board {
             let mut plugs = S3_PLUGS.lock().unwrap_or_else(|e| e.into_inner());
             plugs.get_or_insert_default().insert(id);
         }
-
-        let deadline = Instant::now() + cdc_wait;
-        let (cdc, cdc_path) = loop {
-            match open_cdc(&serial) {
-                Ok(found) => break found,
-                // EBUSY or a held flock: another process has the port.
-                Err(e) if e.kind() == serialport::ErrorKind::NoDevice => {
-                    return Err(AttachError::HeldElsewhere);
-                }
-                Err(e) if Instant::now() >= deadline => return Err(e.into()),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
 
         Ok(Self {
             serial,

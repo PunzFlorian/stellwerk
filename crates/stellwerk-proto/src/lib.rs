@@ -13,10 +13,11 @@ pub const SERIAL_START_HEADER: &str = "stellwerk-start";
 /// Response header of `GET /boards/{id}/serial`: the `since` for the next read.
 pub const SERIAL_NEXT_HEADER: &str = "stellwerk-next";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadPolicy {
     /// Everyone may read the board's serial output.
+    #[default]
     Public,
     /// Only the lease holder may read it.
     Private,
@@ -59,6 +60,8 @@ pub struct Board {
 pub struct ClaimRequest {
     pub holder: String,
     pub purpose: String,
+    /// Public when left out.
+    #[serde(default)]
     pub read: ReadPolicy,
     pub ttl_secs: u64,
 }
