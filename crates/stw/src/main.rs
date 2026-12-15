@@ -4,6 +4,7 @@
 
 mod client;
 mod lease;
+mod mcp;
 mod monitor;
 #[cfg(test)]
 mod tests;
@@ -26,9 +27,10 @@ const USAGE: &str = "usage:
   stw flash <board> --token <t> <elf> --bootloader <bin> --partitions <csv> --app-partition <name>
   stw reset <board> --token <t>
   stw monitor <board> [--token <t>] [--private] [--purpose <text>] [--holder <name>]
+  stw mcp [--holder <name>]
 
 <board> is the USB serial from `stw discover`. Durations: Ns or Nm, at most 10m.
-claim prints the token. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
+claim prints the token. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
 $TMPDIR (macOS) or $XDG_RUNTIME_DIR.";
 
 /// Flags that take a value; `--private` is the only switch.
@@ -116,6 +118,11 @@ async fn run(args: Vec<String>) -> Result<()> {
             a.done()?;
             monitor::run(&c, id, lease).await?
         }
+        ["mcp"] => {
+            let holder = a.holder();
+            a.done()?;
+            mcp::run(c, &holder).await
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -172,13 +179,17 @@ impl Args {
         Err(format!("not used by this command: --{}", unused.join(", --")).into())
     }
 
-    /// Holder: `--holder`, else `$USER`. Purpose: `--purpose`, else the command.
+    /// `--holder`, else `$USER`.
+    fn holder(&mut self) -> String {
+        self.get("holder")
+            .or_else(|| std::env::var("USER").ok())
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    /// Holder: [`Args::holder`]. Purpose: `--purpose`, else the command.
     fn claim(&mut self, command: &str, ttl_secs: u64) -> ClaimRequest {
         ClaimRequest {
-            holder: self
-                .get("holder")
-                .or_else(|| std::env::var("USER").ok())
-                .unwrap_or_else(|| "unknown".into()),
+            holder: self.holder(),
             purpose: self.get("purpose").unwrap_or_else(|| command.into()),
             read: if std::mem::take(&mut self.private) {
                 ReadPolicy::Private

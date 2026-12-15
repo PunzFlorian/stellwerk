@@ -2,17 +2,22 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::Path as UrlPath;
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use rmcp::ServiceExt;
+use serde_json::{Value, json};
 use stellwerk_proto::{self as proto, ErrorBody, LeaseInfo, ReadPolicy};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::client::{Client, Error, Serial};
-use crate::{Args, absolute, board_table, lease, parse_ttl};
+use crate::{Args, absolute, board_table, lease, mcp, parse_ttl};
 
 #[test]
 fn durations() {
@@ -95,6 +100,11 @@ fn discover_columns_align() {
 
 const ID: &str = "80:B5:4E:E9:98:74";
 const TOKEN: &str = "00112233445566778899aabbccddeeff";
+/// Token of board `flaky`: every renew of it fails.
+const FLAKY: &str = "ffffffffffffffffffffffffffffffff";
+
+/// What the fake was asked to do: `claim <holder>`, `renew <ttl>`, `release`.
+type Log = Arc<Mutex<Vec<String>>>;
 
 fn lease_info(holder: &str) -> LeaseInfo {
     LeaseInfo {
@@ -119,8 +129,8 @@ fn authed(h: &HeaderMap) -> bool {
 }
 
 /// A fake stellwerkd: board `ID` is free, board `busy` is held by `alice`, board
-/// `plain` answers attach with a non-JSON error.
-fn fake() -> Router {
+/// `plain` answers attach with a non-JSON error, board `flaky` loses its lease.
+fn fake(log: Log) -> Router {
     Router::new()
         .route(
             "/boards",
@@ -146,13 +156,16 @@ fn fake() -> Router {
         .route(
             "/boards/{id}/lease",
             post(
-                |UrlPath(id): UrlPath<String>, Json(req): Json<proto::ClaimRequest>| async move {
+                |State(log): State<Log>,
+                 UrlPath(id): UrlPath<String>,
+                 Json(req): Json<proto::ClaimRequest>| async move {
                     if id == "busy" {
                         return err(StatusCode::CONFLICT, "busy", Some(lease_info("alice")));
                     }
+                    log.lock().unwrap().push(format!("claim {}", req.holder));
                     // Echo the id and request back, to check what was sent.
                     Json(proto::ClaimResponse {
-                        token: TOKEN.into(),
+                        token: if id == "flaky" { FLAKY } else { TOKEN }.into(),
                         lease: LeaseInfo {
                             holder: format!("{id}/{}", req.holder),
                             purpose: req.purpose,
@@ -164,7 +177,10 @@ fn fake() -> Router {
                 },
             )
             .put(
-                |h: HeaderMap, Json(req): Json<proto::RenewRequest>| async move {
+                |State(log): State<Log>,
+                 h: HeaderMap,
+                 Json(req): Json<proto::RenewRequest>| async move {
+                    log.lock().unwrap().push(format!("renew {}", req.ttl_secs));
                     if !authed(&h) {
                         return err(StatusCode::FORBIDDEN, "not_held", None);
                     }
@@ -173,9 +189,12 @@ fn fake() -> Router {
                     Json(l).into_response()
                 },
             )
-            .delete(|h: HeaderMap| async move {
+            .delete(|State(log): State<Log>, h: HeaderMap| async move {
                 match authed(&h) {
-                    true => StatusCode::NO_CONTENT.into_response(),
+                    true => {
+                        log.lock().unwrap().push("release".into());
+                        StatusCode::NO_CONTENT.into_response()
+                    }
                     false => err(StatusCode::FORBIDDEN, "not_held", None),
                 }
             }),
@@ -227,17 +246,25 @@ fn fake() -> Router {
                 }
             }),
         )
+        .with_state(log)
 }
 
 /// Serve [`fake`] on a fresh socket in the temp dir; returns a client for it.
 async fn serve() -> (Client, PathBuf) {
+    let (c, path, _) = serve_logged().await;
+    (c, path)
+}
+
+async fn serve_logged() -> (Client, PathBuf, Log) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("stw-{}-{n}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    tokio::spawn(async move { axum::serve(listener, fake()).await });
-    (Client::new(path.clone()).unwrap(), path)
+    let log = Log::default();
+    let app = fake(log.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (Client::new(path.clone()).unwrap(), path, log)
 }
 
 fn api(e: Error) -> ErrorBody {
@@ -327,4 +354,241 @@ async fn no_daemon_is_a_transport_error() {
     let path = std::env::temp_dir().join(format!("stw-{}-none.sock", std::process::id()));
     let e = Client::new(path).unwrap().boards().await.unwrap_err();
     assert!(matches!(e, Error::Http(_)), "{e}");
+}
+
+/// An MCP client talking JSON-RPC lines to an [`mcp::Server`] over an in-memory pipe.
+struct McpClient {
+    tx: tokio::io::DuplexStream,
+    rx: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    id: u64,
+    /// Ends after stdin EOF, once the server has released its leases.
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl McpClient {
+    async fn start(c: Client, idle: Duration) -> Self {
+        // One pipe per direction, so dropping `tx` is EOF on the server's stdin.
+        let (tx, stdin) = tokio::io::duplex(1 << 16);
+        let (stdout, rx) = tokio::io::duplex(1 << 16);
+        let s = mcp::Server::new(c, "me", idle);
+        let server = tokio::spawn(async move {
+            let service = s.clone().serve((stdin, stdout)).await.unwrap();
+            service.waiting().await.unwrap();
+            s.release_all().await;
+        });
+        let mut m = McpClient {
+            tx,
+            rx: BufReader::new(rx).lines(),
+            id: 0,
+            server,
+        };
+        let init = json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        });
+        let r = m.request("initialize", init).await;
+        assert_eq!(r["serverInfo"]["name"], "stw");
+        m.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        m
+    }
+
+    async fn send(&mut self, msg: Value) {
+        let line = format!("{msg}\n");
+        self.tx.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let id = self.id;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let line = self.rx.next_line().await.unwrap().unwrap();
+        let mut r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["id"], id, "{line}");
+        r["result"].take()
+    }
+
+    /// Calls a tool; returns its JSON result, or Err with its error body.
+    async fn call(&mut self, tool: &str, args: Value) -> Result<Value, Value> {
+        let r = self
+            .request("tools/call", json!({"name": tool, "arguments": args}))
+            .await;
+        let body = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        if r["isError"] == true {
+            Err(body)
+        } else {
+            Ok(body)
+        }
+    }
+
+    /// Closes stdin and waits until the server has stopped.
+    async fn close(self) {
+        drop(self.tx);
+        self.server.await.unwrap();
+    }
+}
+
+fn count(log: &Log, entry: &str) -> usize {
+    log.lock().unwrap().iter().filter(|e| *e == entry).count()
+}
+
+#[tokio::test]
+async fn mcp_tools_against_fake_daemon() {
+    let (c, path, log) = serve_logged().await;
+    let mut m = McpClient::start(c, mcp::IDLE).await;
+    let b = json!({"board": ID});
+
+    let tools = m.request("tools/list", json!({})).await;
+    let mut names: Vec<_> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    let want = [
+        "claim_board",
+        "flash",
+        "list_boards",
+        "release_board",
+        "reset",
+        "serial_read",
+        "serial_write",
+    ];
+    assert_eq!(names, want);
+
+    assert_eq!(
+        m.call("list_boards", json!({})).await.unwrap()[0]["claimed_here"],
+        false
+    );
+    let e = m.call("reset", b.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "not_claimed");
+
+    let claim = json!({"board": ID, "purpose": "test fix"});
+    let r = m.call("claim_board", claim.clone()).await.unwrap();
+    let holder = format!("{ID}/me (mcp {})", std::process::id());
+    assert_eq!(r["lease"]["holder"], holder);
+    assert_eq!(r["lease"]["purpose"], "test fix");
+    assert_eq!(r["lease"].get("token"), None);
+    // Claiming again keeps the lease and renews it.
+    let renews = count(&log, "renew 60");
+    m.call("claim_board", claim).await.unwrap();
+    assert!(count(&log, "renew 60") > renews);
+    assert_eq!(
+        m.call("list_boards", json!({})).await.unwrap()[0]["claimed_here"],
+        true
+    );
+
+    let busy = json!({"board": "busy", "purpose": "x"});
+    let e = m.call("claim_board", busy).await.unwrap_err();
+    assert_eq!(
+        (&e["code"], &e["lease"]["holder"]),
+        (&json!("busy"), &json!("alice"))
+    );
+
+    let mut flash = json!({
+        "board": ID,
+        "elf": "fw.elf",
+        "bootloader": "/b/bootloader.bin",
+        "partition_table": "/b/partitions.csv",
+        "app_partition": "factory",
+    });
+    let e = m.call("flash", flash.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "bad_request");
+    flash["elf"] = "/b/fw.elf".into();
+    let r = m.call("flash", flash).await.unwrap();
+    // serial_since is where the fake's output ends: 3 + its echoed query.
+    let end = 3 + format!("query since={}&wait_ms=0", u64::MAX).len();
+    assert_eq!(r["serial_since"], end);
+    assert_eq!(count(&log, "renew 120"), 1, "flash needs 60 s left");
+    assert_eq!(
+        m.call("reset", b.clone()).await.unwrap()["serial_since"],
+        end
+    );
+
+    let w = json!({"board": ID, "data": "hi\n"});
+    assert_eq!(m.call("serial_write", w).await.unwrap()["written"], 3);
+    let read = json!({"board": ID, "since": 0, "wait_ms": 100, "max_bytes": 5});
+    let r = m.call("serial_read", read).await.unwrap();
+    let want = json!({"start": 3, "next": 8, "dropped": 3, "truncated": true, "data": "query"});
+    assert_eq!(r, want);
+    // Unclaimed boards read without a token; no `since` reports nothing dropped.
+    let r = m
+        .call("serial_read", json!({"board": "other"}))
+        .await
+        .unwrap();
+    assert_eq!((&r["dropped"], &r["truncated"]), (&json!(0), &json!(false)));
+    assert_eq!(r["data"], "query since=0&wait_ms=5000");
+    let big = json!({"board": ID, "max_bytes": 70000});
+    assert_eq!(
+        m.call("serial_read", big).await.unwrap_err()["code"],
+        "bad_request"
+    );
+
+    m.call("release_board", b.clone()).await.unwrap();
+    assert_eq!(count(&log, "release"), 1);
+    let e = m.call("release_board", b.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "not_claimed");
+
+    // Stdin EOF releases what is still held.
+    let claim = json!({"board": ID, "purpose": "again"});
+    m.call("claim_board", claim).await.unwrap();
+    m.close().await;
+    assert_eq!(count(&log, "release"), 2);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn mcp_reports_lost_and_idle_leases() {
+    let (c, path, log) = serve_logged().await;
+    let idle = Duration::from_secs(2);
+    let mut m = McpClient::start(c, idle).await;
+
+    // The first renew goes out at once and fails for `flaky`.
+    let flaky = json!({"board": "flaky", "purpose": "x"});
+    m.call("claim_board", flaky).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let w = json!({"board": "flaky", "data": "x"});
+    let e = m.call("serial_write", w.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "lease_lost");
+    assert!(
+        e["message"].as_str().unwrap().contains("not_held message"),
+        "{e}"
+    );
+    let e = m.call("serial_write", w).await.unwrap_err();
+    assert_eq!(e["code"], "not_claimed", "lease_lost is reported once");
+
+    // Any call naming the board, serial_read included, resets the idle timer.
+    let b = json!({"board": ID});
+    m.call("claim_board", json!({"board": ID, "purpose": "x"}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let read = json!({"board": ID, "wait_ms": 0});
+    m.call("serial_read", read).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    m.call("reset", b.clone()).await.unwrap();
+    assert_eq!(count(&log, "release"), 0);
+
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    assert_eq!(count(&log, "release"), 1);
+    let e = m.call("reset", b).await.unwrap_err();
+    let msg = format!("lease on {ID} released after 2 s without a tool call; claim_board again");
+    assert_eq!(
+        (&e["code"], &e["message"]),
+        (&json!("lease_lost"), &json!(msg))
+    );
+    m.close().await;
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn mcp_without_daemon_is_unreachable() {
+    let path = std::env::temp_dir().join(format!("stw-{}-mcp-none.sock", std::process::id()));
+    let mut m = McpClient::start(Client::new(path).unwrap(), mcp::IDLE).await;
+    let e = m.call("list_boards", json!({})).await.unwrap_err();
+    assert_eq!(e["code"], "unreachable");
+    m.close().await;
 }
