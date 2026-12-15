@@ -447,6 +447,16 @@ fn publish_locked<K>(st: &mut State, devs: &HashMap<String, Dev<K>>) {
         .map(|(id, _)| id.as_str())
         .collect();
     st.reg.reconcile(held);
+    // Serial reads waiting on a board that left re-check it now, not at their deadline.
+    for (id, ring) in &st.rings {
+        if st
+            .boards
+            .get(id)
+            .is_none_or(|e| e.state != BoardState::Attached)
+        {
+            ring.end_tx.send_modify(|_| {});
+        }
+    }
 }
 
 fn board_thread(

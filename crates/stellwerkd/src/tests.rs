@@ -747,6 +747,40 @@ fn stale_socket_removed_live_one_kept() {
 }
 
 #[tokio::test]
+async fn detach_and_unplug_end_long_poll() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let poll = || {
+        let (app, uri) = (d.app.clone(), format!("/boards/{B}/serial?wait_ms=20000"));
+        tokio::spawn(async move {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            app.oneshot(req).await.unwrap().status()
+        })
+    };
+    let ended = |p| async { tokio::time::timeout(Duration::from_secs(2), p).await };
+
+    let p = poll();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let detach = format!("/boards/{B}/detach");
+    assert_eq!(
+        d.call(Method::POST, &detach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(ended(p).await.unwrap().unwrap(), StatusCode::CONFLICT);
+
+    let attach = format!("/boards/{B}/attach");
+    assert_eq!(
+        d.call(Method::POST, &attach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    d.wait_state(B, "attached").await;
+    let p = poll();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    d.fake.world().devices.clear();
+    assert_eq!(ended(p).await.unwrap().unwrap(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn shutdown_ends_long_poll_and_refuses_new_commands() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
