@@ -33,6 +33,10 @@ pub struct IdfImage {
 
 /// One ESP32 board, held exclusively: the JTAG interface through a nusb claim kept for
 /// the board's whole lifetime, the CDC port through an exclusive (TIOCEXCL) serial open.
+///
+/// Dropping it takes about 2 s on macOS: after probe-rs reads the JTAG capability
+/// descriptor, the CDC driver's next control request waits ~2 s, and closing the port
+/// is that request. Measured on an ESP32-S3; it only delays shutdown and detach.
 pub struct Esp32Board {
     pub serial: String,
     pub chip: String,
