@@ -12,21 +12,23 @@ use crate::lease;
 /// How long one serial read waits for output; below the daemon's 25 s cap.
 const WAIT_MS: u64 = 20_000;
 
-/// With `token`, use that lease and leave it as it is on exit. Without, claim one with
-/// `claim` (TTL [`lease::TTL_SECS`]) and release it on exit. A board busy under a
-/// public lease is tailed read-only. Shows output from now on, not what was buffered.
+/// The lease monitor works under.
+pub enum Lease {
+    /// A lease the caller holds; monitor leaves it as it is on exit.
+    Token(String),
+    /// Claim one (TTL [`lease::TTL_SECS`]) and release it on exit.
+    Claim(ClaimRequest),
+}
+
+/// Runs under `lease`. A board busy under a public lease is tailed read-only.
+/// Shows output from now on, not what was buffered.
 /// Ends on Ctrl-C or SIGTERM; stdin EOF only stops sending, so `stw monitor B > log &`
 /// keeps logging.
-pub async fn run(
-    c: &Client,
-    id: &str,
-    token: Option<String>,
-    claim: ClaimRequest,
-) -> crate::Result<()> {
+pub async fn run(c: &Client, id: &str, lease: Lease) -> crate::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
-    let (token, owned) = match token {
-        Some(t) => (Some(t), false),
-        None => match c.claim(id, &claim).await {
+    let (token, owned) = match lease {
+        Lease::Token(t) => (Some(t), false),
+        Lease::Claim(claim) => match c.claim(id, &claim).await {
             Ok(r) => (Some(r.token), true),
             Err(Error::Api(b))
                 if b.code == "busy"

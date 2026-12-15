@@ -52,6 +52,11 @@ fn args_mix_flags_and_positionals() {
     assert!(a.private);
     assert_eq!(a.need("token").unwrap(), "t");
     assert!(a.need("partitions").is_err());
+    let unused = a.done().unwrap_err().to_string();
+    assert_eq!(unused, "not used by this command: --bootloader, --private");
+    a.claim("stw claim", 60);
+    a.get("bootloader");
+    assert!(a.done().is_ok());
     assert!(Args::parse(vec!["--token".into()]).is_err());
     assert!(Args::parse(vec!["--nope".into(), "x".into()]).is_err());
 }

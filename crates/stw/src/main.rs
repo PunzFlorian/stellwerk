@@ -63,20 +63,35 @@ async fn run(args: Vec<String>) -> Result<()> {
     let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
     match pos[..] {
         ["discover"] => {
+            a.done()?;
             print!("{}", board_table(&c.boards().await?));
         }
-        ["attach", id] => c.attach(id).await?,
-        ["detach", id] => c.detach(id).await?,
+        ["attach", id] => {
+            a.done()?;
+            c.attach(id).await?
+        }
+        ["detach", id] => {
+            a.done()?;
+            c.detach(id).await?
+        }
         ["claim", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
-            println!("{}", c.claim(id, &a.claim("stw claim", ttl)).await?.token);
+            let req = a.claim("stw claim", ttl);
+            a.done()?;
+            println!("{}", c.claim(id, &req).await?.token);
         }
         ["renew", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
-            let l = c.renew(id, &a.need("token")?, ttl).await?;
+            let token = a.need("token")?;
+            a.done()?;
+            let l = c.renew(id, &token, ttl).await?;
             println!("expires in {}s", l.expires_in_secs);
         }
-        ["release", id] => c.release(id, &a.need("token")?).await?,
+        ["release", id] => {
+            let token = a.need("token")?;
+            a.done()?;
+            c.release(id, &token).await?
+        }
         ["flash", id, elf] => {
             let req = FlashRequest {
                 elf: absolute(elf)?,
@@ -84,12 +99,22 @@ async fn run(args: Vec<String>) -> Result<()> {
                 partition_table: absolute(&a.need("partitions")?)?,
                 app_partition: a.need("app-partition")?,
             };
-            c.flash(id, &a.need("token")?, &req).await?
+            let token = a.need("token")?;
+            a.done()?;
+            c.flash(id, &token, &req).await?
         }
-        ["reset", id] => c.reset(id, &a.need("token")?).await?,
+        ["reset", id] => {
+            let token = a.need("token")?;
+            a.done()?;
+            c.reset(id, &token).await?
+        }
         ["monitor", id] => {
-            let token = a.get("token");
-            monitor::run(&c, id, token, a.claim("stw monitor", lease::TTL_SECS)).await?
+            let lease = match a.get("token") {
+                Some(t) => monitor::Lease::Token(t),
+                None => monitor::Lease::Claim(a.claim("stw monitor", lease::TTL_SECS)),
+            };
+            a.done()?;
+            monitor::run(&c, id, lease).await?
         }
         _ => return Err(USAGE.into()),
     }
@@ -134,6 +159,19 @@ impl Args {
             .ok_or_else(|| format!("--{flag} is required").into())
     }
 
+    /// Fails on a flag the command did not use, before anything is sent.
+    fn done(&self) -> Result<()> {
+        let mut unused: Vec<&str> = self.flags.keys().map(String::as_str).collect();
+        if self.private {
+            unused.push("private");
+        }
+        unused.sort();
+        if unused.is_empty() {
+            return Ok(());
+        }
+        Err(format!("not used by this command: --{}", unused.join(", --")).into())
+    }
+
     /// Holder: `--holder`, else `$USER`. Purpose: `--purpose`, else the command.
     fn claim(&mut self, command: &str, ttl_secs: u64) -> ClaimRequest {
         ClaimRequest {
@@ -142,7 +180,7 @@ impl Args {
                 .or_else(|| std::env::var("USER").ok())
                 .unwrap_or_else(|| "unknown".into()),
             purpose: self.get("purpose").unwrap_or_else(|| command.into()),
-            read: if self.private {
+            read: if std::mem::take(&mut self.private) {
                 ReadPolicy::Private
             } else {
                 ReadPolicy::Public
