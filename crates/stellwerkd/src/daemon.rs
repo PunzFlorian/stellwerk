@@ -59,6 +59,8 @@ pub struct Entry {
     pub state: BoardState,
     /// The board thread's inbox, while attached.
     pub cmd: Option<mpsc::Sender<Msg>>,
+    /// The daemon tries to attach it: a detached board with `want` is being re-attached.
+    pub want: bool,
 }
 
 impl State {
@@ -426,7 +428,16 @@ fn publish_locked<K>(st: &mut State, devs: &HashMap<String, Dev<K>>) {
                 Kind::Waiting { .. } => (BoardState::Detached, None),
             };
             let chip = d.chip.clone();
-            (id.clone(), Entry { chip, state, cmd })
+            let want = d.want;
+            (
+                id.clone(),
+                Entry {
+                    chip,
+                    state,
+                    cmd,
+                    want,
+                },
+            )
         })
         .collect();
     let held: Vec<&str> = st
@@ -436,6 +447,16 @@ fn publish_locked<K>(st: &mut State, devs: &HashMap<String, Dev<K>>) {
         .map(|(id, _)| id.as_str())
         .collect();
     st.reg.reconcile(held);
+    // Serial reads waiting on a board that left re-check it now, not at their deadline.
+    for (id, ring) in &st.rings {
+        if st
+            .boards
+            .get(id)
+            .is_none_or(|e| e.state != BoardState::Attached)
+        {
+            ring.end_tx.send_modify(|_| {});
+        }
+    }
 }
 
 fn board_thread(

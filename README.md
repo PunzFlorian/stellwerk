@@ -9,9 +9,9 @@ and tools ask the daemon for a time-limited lease and flash, reset and talk to t
 board through it. Without a lease, the answer is "busy, held by X", not a silently
 overwritten flash.
 
-Status: early design, nothing usable yet.
+Status: early. The daemon and the `stw` CLI work; `stw mcp` is not built yet.
 
-## Planned layout
+## Layout
 
 ```
 crates/
@@ -19,18 +19,26 @@ crates/
   stellwerk-hw/      discovery, exclusive claim, flash/reset (probe-rs), serial
   stellwerk-proto/   request/response types shared by daemon and clients
   stellwerkd/        daemon: holds the claims and leases, serves the API
-  stw/               CLI client, and `stw mcp` (MCP server over stdio)
+  stw/               CLI client; later `stw mcp` (MCP server over stdio)
 ```
 
-## Planned usage
+## Usage
+
+Start `stellwerkd`, then use `stw`.
 
 ```sh
-stw ls                                  # boards and who holds them
-stw claim drive-control --ttl 10m       # take a lease
-stw flash drive-control firmware.elf
-stw monitor drive-control
-stw release drive-control
+stw discover                     # boards and who holds them
+B=3C:84:27:00:00:01              # a board's USB serial, from discover
+T=$(stw claim $B --ttl 10m --purpose "test fix")   # prints the lease token
+stw flash $B --token $T firmware.elf \
+  --bootloader bootloader.bin --partitions partitions.csv --app-partition ota_0
+stw monitor $B --token $T        # serial output; stdin lines go to the board
+stw release $B --token $T
 ```
+
+`stw` with no arguments lists every command. Both find the socket in
+`$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
+`$XDG_RUNTIME_DIR`.
 
 ## Scope (v1)
 

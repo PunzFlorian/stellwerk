@@ -22,6 +22,8 @@ enum Behaviour {
     Ok,
     Held,
     Unsupported,
+    /// Attach fails; the daemon keeps retrying.
+    Fail,
 }
 
 #[derive(Default)]
@@ -63,6 +65,7 @@ impl Hw for Fake {
         match behaviour {
             Behaviour::Held => Err(AttachError::HeldElsewhere),
             Behaviour::Unsupported => Err(AttachError::Unsupported("IDCODE [0x00005c25]".into())),
+            Behaviour::Fail => Err("no CDC port".into()),
             Behaviour::Ok => {
                 w.attaches += 1;
                 Ok(Box::new(FakeBoard(self.clone())))
@@ -431,18 +434,14 @@ async fn replug_with_new_device_id_reattaches() {
 }
 
 #[tokio::test]
-async fn unplug_hides_board_and_keeps_lease() {
+async fn unplug_lists_board_absent_and_keeps_lease() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
     let token = d.claim("public", 600).await;
     d.fake.world().devices.clear();
-    for _ in 0..300 {
-        if d.board(B).await.is_null() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(d.board(B).await.is_null());
+    let b = d.wait_state(B, "absent").await;
+    assert_eq!(b["lease"]["holder"], "agent-1");
+    assert!(b["chip"].is_null());
     let reset = format!("/boards/{B}/reset");
     assert_eq!(
         d.call(Method::POST, &reset, Some(&token), None).await.0,
@@ -488,7 +487,26 @@ async fn held_and_unsupported_boards_are_listed_not_attached() {
         .await;
     assert_eq!(
         (s, v["code"].as_str()),
-        (StatusCode::NOT_FOUND, Some("absent"))
+        (StatusCode::CONFLICT, Some("unsupported"))
+    );
+    assert_eq!(v["message"], "unsupported chip: IDCODE [0x00005c25]");
+    let (s, v) = d
+        .json(
+            Method::POST,
+            "/boards/held/lease",
+            None,
+            Some(json!({
+        "holder": "a", "purpose": "p", "read": "public", "ttl_secs": 60})),
+        )
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("held_elsewhere"))
+    );
+    let (s, v) = d.json(Method::GET, "/boards/held/serial", None, None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("held_elsewhere"))
     );
 
     // Once the other process lets go, the retry attaches it.
@@ -523,7 +541,7 @@ async fn manual_mode_attach_and_detach() {
     // 204 means the daemon no longer holds the hardware.
     assert_eq!(d.fake.world().log.last().unwrap(), "released");
     assert_eq!(d.board(B).await["state"], "detached");
-    let (s, _) = d
+    let (s, v) = d
         .json(
             Method::POST,
             &lease,
@@ -532,7 +550,26 @@ async fn manual_mode_attach_and_detach() {
         "holder": "a", "purpose": "p", "read": "public", "ttl_secs": 60})),
         )
         .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("detached"))
+    );
+}
+
+#[tokio::test]
+async fn board_being_attached_says_retry() {
+    let d = start(&[(B, 1, Behaviour::Fail)], true);
+    d.wait_state(B, "detached").await;
+    let body = json!({"holder": "a", "purpose": "p", "ttl_secs": 60});
+    let lease = format!("/boards/{B}/lease");
+    let (s, v) = d.json(Method::POST, &lease, None, Some(body)).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["message"], "board is being re-attached, retry");
+    let token = "00".repeat(16);
+    let reset = format!("/boards/{B}/reset");
+    let (s, v) = d.json(Method::POST, &reset, Some(&token), None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["message"], "board is being re-attached, retry");
 }
 
 #[tokio::test]
@@ -693,26 +730,6 @@ fn private_ring_cleared_on_passive_expiry() {
 }
 
 #[test]
-fn socket_path_resolution() {
-    let env = |pairs: &'static [(&str, &str)]| {
-        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
-    };
-    let p = crate::socket_path(
-        env(&[("STELLWERK_SOCKET", "/s.sock"), ("TMPDIR", "/t")]),
-        true,
-    );
-    assert_eq!(p.unwrap(), std::path::Path::new("/s.sock"));
-    let p = crate::socket_path(env(&[("TMPDIR", "/t/")]), true);
-    assert_eq!(p.unwrap(), std::path::Path::new("/t/stellwerk.sock"));
-    let p = crate::socket_path(env(&[("XDG_RUNTIME_DIR", "/run/user/1")]), false);
-    assert_eq!(
-        p.unwrap(),
-        std::path::Path::new("/run/user/1/stellwerk.sock")
-    );
-    assert!(crate::socket_path(env(&[("TMPDIR", "/t")]), false).is_err());
-}
-
-#[test]
 fn stale_socket_removed_live_one_kept() {
     let dir = std::env::temp_dir().join(format!("stellwerkd-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -727,6 +744,40 @@ fn stale_socket_removed_live_one_kept() {
     assert!(crate::remove_stale_socket(&path).is_ok());
     assert!(!path.exists());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn detach_and_unplug_end_long_poll() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let poll = || {
+        let (app, uri) = (d.app.clone(), format!("/boards/{B}/serial?wait_ms=20000"));
+        tokio::spawn(async move {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            app.oneshot(req).await.unwrap().status()
+        })
+    };
+    let ended = |p| async { tokio::time::timeout(Duration::from_secs(2), p).await };
+
+    let p = poll();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let detach = format!("/boards/{B}/detach");
+    assert_eq!(
+        d.call(Method::POST, &detach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(ended(p).await.unwrap().unwrap(), StatusCode::CONFLICT);
+
+    let attach = format!("/boards/{B}/attach");
+    assert_eq!(
+        d.call(Method::POST, &attach, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    d.wait_state(B, "attached").await;
+    let p = poll();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    d.fake.world().devices.clear();
+    assert_eq!(ended(p).await.unwrap().unwrap(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

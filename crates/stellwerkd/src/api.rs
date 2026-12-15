@@ -42,21 +42,35 @@ pub fn router(shared: Arc<Shared>) -> Router {
 async fn list(State(sh): Sh) -> Json<Vec<proto::Board>> {
     let st = sh.lock();
     let now = Instant::now();
-    Json(
-        st.boards
-            .iter()
-            .map(|(id, e)| proto::Board {
-                id: id.clone(),
-                chip: e.chip.clone(),
-                state: e.state,
-                lease: st
-                    .reg
-                    .status(id, now)
-                    .and_then(|s| s.lease)
-                    .map(|l| lease_info(&l)),
-            })
-            .collect(),
-    )
+    let mut boards: Vec<_> = st
+        .boards
+        .iter()
+        .map(|(id, e)| proto::Board {
+            id: id.clone(),
+            chip: e.chip.clone(),
+            state: e.state,
+            lease: st
+                .reg
+                .status(id, now)
+                .and_then(|s| s.lease)
+                .map(|l| lease_info(&l)),
+        })
+        .collect();
+    // Unplugged boards whose lease is still live.
+    boards.extend(
+        st.reg
+            .list(now)
+            .into_iter()
+            .filter(|s| !st.boards.contains_key(&s.id))
+            .map(|s| proto::Board {
+                id: s.id,
+                chip: None,
+                state: proto::BoardState::Absent,
+                lease: s.lease.as_ref().map(lease_info),
+            }),
+    );
+    boards.sort_by(|a, b| a.id.cmp(&b.id));
+    Json(boards)
 }
 
 async fn attach(State(sh): Sh, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -93,15 +107,18 @@ async fn claim(
     };
     let mut st = sh.lock();
     let now = Instant::now();
-    let token = st.reg.claim(
-        &id,
-        req.holder,
-        req.purpose,
-        read,
-        Duration::from_secs(req.ttl_secs),
-        secret,
-        now,
-    )?;
+    let token = st
+        .reg
+        .claim(
+            &id,
+            req.holder,
+            req.purpose,
+            read,
+            Duration::from_secs(req.ttl_secs),
+            secret,
+            now,
+        )
+        .map_err(|e| not_ready(&st, &id, e))?;
     st.lease_changed(&id, now);
     Ok(Json(proto::ClaimResponse {
         token: to_hex(token.as_bytes()),
@@ -180,12 +197,11 @@ async fn write_serial(
 /// Queue `op` on the board's thread and wait for it. The thread checks the lease when
 /// the command starts.
 async fn command(sh: &Shared, id: &str, token: Token, op: Op) -> ApiResult<StatusCode> {
-    let inbox = sh
-        .lock()
-        .boards
-        .get(id)
-        .and_then(|e| e.cmd.clone())
-        .ok_or_else(ApiError::absent)?;
+    let inbox = {
+        let st = sh.lock();
+        let cmd = st.boards.get(id).and_then(|e| e.cmd.clone());
+        cmd.ok_or_else(|| not_ready(&st, id, LeaseError::Absent))?
+    };
     let (reply, rx) = oneshot::channel();
     inbox
         .send(Msg::Cmd(Cmd { op, token, reply }))
@@ -219,7 +235,9 @@ async fn read_serial(
         let mut end = {
             let mut st = sh.lock();
             let now = Instant::now();
-            st.reg.can_read(&id, token.as_ref(), now)?;
+            st.reg
+                .can_read(&id, token.as_ref(), now)
+                .map_err(|e| not_ready(&st, &id, e))?;
             let ring = st.ring(&id, now);
             let (start, data) = ring.read(q.since);
             if !data.is_empty() || tokio::time::Instant::now() >= deadline || *shutdown.borrow() {
@@ -240,6 +258,33 @@ async fn read_serial(
             _ = tokio::time::sleep_until(deadline) => {}
             _ = shutdown.wait_for(|s| *s) => {}
         }
+    }
+}
+
+/// `e`, except that `Absent` for a board that is connected but not attached says why.
+fn not_ready(st: &crate::daemon::State, id: &str, e: LeaseError) -> ApiError {
+    let Some(entry) = st.boards.get(id).filter(|_| e == LeaseError::Absent) else {
+        return e.into();
+    };
+    let conflict = |code, message: String| ApiError::new(StatusCode::CONFLICT, code, message);
+    match entry.state {
+        proto::BoardState::Unsupported => conflict(
+            "unsupported",
+            format!(
+                "unsupported chip: {}",
+                entry.chip.as_deref().unwrap_or("unknown")
+            ),
+        ),
+        proto::BoardState::HeldElsewhere => {
+            conflict("held_elsewhere", "board is held by another process".into())
+        }
+        proto::BoardState::Detached if entry.want => {
+            ApiError::hardware("board is being re-attached, retry")
+        }
+        proto::BoardState::Detached => {
+            conflict("detached", "board is detached, attach it first".into())
+        }
+        proto::BoardState::Attached | proto::BoardState::Absent => e.into(),
     }
 }
 
