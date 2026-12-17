@@ -408,9 +408,9 @@ fn err(code: &str, message: String) -> String {
 fn api(e: client::Error) -> String {
     let body = match e {
         client::Error::Api(b) => b,
-        client::Error::Http(_) => ErrorBody {
+        client::Error::Unreachable(_) | client::Error::Http(_) => ErrorBody {
             code: "unreachable".into(),
-            message: format!("{e}; is stellwerkd running?"),
+            message: e.to_string(),
             lease: None,
         },
     };

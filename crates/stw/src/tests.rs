@@ -270,7 +270,7 @@ async fn serve_logged() -> (Client, PathBuf, Log) {
 fn api(e: Error) -> ErrorBody {
     match e {
         Error::Api(b) => b,
-        Error::Http(e) => panic!("not an API error: {e}"),
+        e => panic!("not an API error: {e}"),
     }
 }
 
@@ -352,8 +352,13 @@ async fn keep_returns_the_failed_renew() {
 #[tokio::test]
 async fn no_daemon_is_a_transport_error() {
     let path = std::env::temp_dir().join(format!("stw-{}-none.sock", std::process::id()));
-    let e = Client::new(path).unwrap().boards().await.unwrap_err();
-    assert!(matches!(e, Error::Http(_)), "{e}");
+    let e = Client::new(path.clone())
+        .unwrap()
+        .boards()
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, Error::Unreachable(p) if *p == path), "{e:?}");
+    assert!(e.to_string().contains("not reachable at"), "{e}");
 }
 
 /// An MCP client talking JSON-RPC lines to an [`mcp::Server`] over an in-memory pipe.

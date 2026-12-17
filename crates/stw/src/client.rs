@@ -11,7 +11,9 @@ pub enum Error {
     /// The daemon answered with an error. Bodies that are not `{code, message, lease?}`
     /// get the code `http`.
     Api(proto::ErrorBody),
-    /// The request did not complete: no daemon on the socket, or a broken connection.
+    /// Nothing accepted the connection on this socket: no daemon, or the wrong path.
+    Unreachable(PathBuf),
+    /// The request did not complete: the connection broke mid-request.
     Http(reqwest::Error),
 }
 
@@ -19,6 +21,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Api(b) => f.write_str(&b.message),
+            Error::Unreachable(p) => write!(
+                f,
+                "stellwerkd not reachable at {} (is it running? set STELLWERK_SOCKET to use another socket)",
+                p.display()
+            ),
             Error::Http(e) => {
                 write!(f, "stellwerkd: {e}")?;
                 let mut source = std::error::Error::source(e);
@@ -55,42 +62,45 @@ pub struct Serial {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    socket: PathBuf,
 }
 
 impl Client {
     /// No request timeout: a flash and a serial long-poll take long.
     pub fn new(socket: PathBuf) -> Result<Self> {
-        let http = reqwest::Client::builder().unix_socket(socket).build()?;
-        Ok(Self { http })
+        let http = reqwest::Client::builder()
+            .unix_socket(socket.clone())
+            .build()?;
+        Ok(Self { http, socket })
     }
 
     pub async fn boards(&self) -> Result<Vec<proto::Board>> {
         let url = Url::parse("http://stellwerk/boards").expect("static url");
-        Ok(send(self.http.get(url)).await?.json().await?)
+        Ok(self.send(self.http.get(url)).await?.json().await?)
     }
 
     pub async fn attach(&self, id: &str) -> Result<()> {
-        send(self.http.post(url(id, "attach"))).await.map(drop)
+        self.send(self.http.post(url(id, "attach"))).await.map(drop)
     }
 
     pub async fn detach(&self, id: &str) -> Result<()> {
-        send(self.http.post(url(id, "detach"))).await.map(drop)
+        self.send(self.http.post(url(id, "detach"))).await.map(drop)
     }
 
     pub async fn claim(&self, id: &str, req: &proto::ClaimRequest) -> Result<proto::ClaimResponse> {
         let r = self.http.post(url(id, "lease")).json(req);
-        Ok(send(r).await?.json().await?)
+        Ok(self.send(r).await?.json().await?)
     }
 
     pub async fn renew(&self, id: &str, token: &str, ttl_secs: u64) -> Result<proto::LeaseInfo> {
         let r = self.http.put(url(id, "lease")).bearer_auth(token);
         let r = r.json(&proto::RenewRequest { ttl_secs });
-        Ok(send(r).await?.json().await?)
+        Ok(self.send(r).await?.json().await?)
     }
 
     pub async fn release(&self, id: &str, token: &str) -> Result<()> {
         let r = self.http.delete(url(id, "lease")).bearer_auth(token);
-        send(r).await.map(drop)
+        self.send(r).await.map(drop)
     }
 
     /// The request's paths must be absolute.
@@ -100,12 +110,12 @@ impl Client {
             .post(url(id, "flash"))
             .bearer_auth(token)
             .json(req);
-        send(r).await.map(drop)
+        self.send(r).await.map(drop)
     }
 
     pub async fn reset(&self, id: &str, token: &str) -> Result<()> {
         let r = self.http.post(url(id, "reset")).bearer_auth(token);
-        send(r).await.map(drop)
+        self.send(r).await.map(drop)
     }
 
     /// Serial output from offset `since`, waiting up to `wait_ms` (the daemon caps it
@@ -123,7 +133,7 @@ impl Client {
         if let Some(t) = token {
             r = r.bearer_auth(t);
         }
-        let resp = send(r).await?;
+        let resp = self.send(r).await?;
         let header = |name| {
             resp.headers()
                 .get(name)
@@ -145,7 +155,7 @@ impl Client {
             .post(url(id, "serial"))
             .bearer_auth(token)
             .body(data);
-        send(r).await.map(drop)
+        self.send(r).await.map(drop)
     }
 }
 
@@ -158,22 +168,27 @@ fn url(id: &str, tail: &str) -> Url {
     u
 }
 
-/// Send `req`; turn a non-success answer into [`Error::Api`].
-async fn send(req: RequestBuilder) -> Result<Response> {
-    let resp = req.send().await?;
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
+impl Client {
+    /// Send `req`; turn a non-success answer into [`Error::Api`].
+    async fn send(&self, req: RequestBuilder) -> Result<Response> {
+        let resp = req.send().await.map_err(|e| match e.is_connect() {
+            true => Error::Unreachable(self.socket.clone()),
+            false => Error::Http(e),
+        })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.bytes().await?;
+        Err(serde_json::from_slice(&body)
+            .map(Error::Api)
+            .unwrap_or_else(|_| {
+                generic(format!(
+                    "stellwerkd answered {status}: {}",
+                    String::from_utf8_lossy(&body).trim()
+                ))
+            }))
     }
-    let body = resp.bytes().await?;
-    Err(serde_json::from_slice(&body)
-        .map(Error::Api)
-        .unwrap_or_else(|_| {
-            generic(format!(
-                "stellwerkd answered {status}: {}",
-                String::from_utf8_lossy(&body).trim()
-            ))
-        }))
 }
 
 fn generic(message: String) -> Error {
