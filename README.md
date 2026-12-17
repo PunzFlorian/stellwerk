@@ -9,7 +9,7 @@ and tools ask the daemon for a time-limited lease and flash, reset and talk to t
 board through it. Without a lease, the answer is "busy, held by X", not a silently
 overwritten flash.
 
-Status: early. The daemon and the `stw` CLI work; `stw mcp` is not built yet.
+Status: early. The daemon, the `stw` CLI and `stw mcp` work.
 
 ## Layout
 
@@ -19,7 +19,7 @@ crates/
   stellwerk-hw/      discovery, exclusive claim, flash/reset (probe-rs), serial
   stellwerk-proto/   request/response types shared by daemon and clients
   stellwerkd/        daemon: holds the claims and leases, serves the API
-  stw/               CLI client; later `stw mcp` (MCP server over stdio)
+  stw/               CLI client, and `stw mcp` (MCP server over stdio)
 ```
 
 ## Usage
@@ -35,6 +35,20 @@ stw flash $B --token $T firmware.elf \
 stw monitor $B --token $T        # serial output; stdin lines go to the board
 stw release $B --token $T
 ```
+
+### Agents (MCP)
+
+`stw mcp` serves MCP over stdio. Register it with Claude Code:
+
+```sh
+claude mcp add stellwerk -- stw mcp --holder claude
+```
+
+Tools: `list_boards`, `claim_board`, `release_board`, `flash`, `reset`,
+`serial_read`, `serial_write`. The server keeps lease tokens to itself and renews each
+lease while the agent uses its board. It releases a lease on `release_board`, after
+10 minutes without a tool call on that board, and when the client closes stdin. Others
+see the holder as `claude (mcp <pid>)`.
 
 `stw` with no arguments lists every command. Both find the socket in
 `$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
