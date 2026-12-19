@@ -1,64 +1,100 @@
 # Stellwerk
 
-Exclusive, leased access to connected ESP32 boards for agents and tools.
+Stellwerk gives agents and tools exclusive, time-limited access to connected ESP32-S3
+boards. Two agents flashing the same board no longer overwrite each other silently:
+the second gets `busy, held by <holder>`.
 
-A Stellwerk (signal box) sets one route at a time, and its interlocking keeps two
-trains off the same track. This project does the same for dev boards: a daemon claims
-each connected board's USB serial and JTAG, so nothing can reach it directly. Agents
-and tools ask the daemon for a time-limited lease and flash, reset and talk to the
-board through it. Without a lease, the answer is "busy, held by X", not a silently
-overwritten flash.
-
-Status: early. The daemon, the `stw` CLI and `stw mcp` work.
-
-## Layout
-
-```
-crates/
-  stellwerk-core/    leases and board registry, pure logic, no IO
-  stellwerk-hw/      discovery, exclusive claim, flash/reset (probe-rs), serial
-  stellwerk-proto/   request/response types shared by daemon and clients
-  stellwerkd/        daemon: holds the claims and leases, serves the API
-  stw/               CLI client, and `stw mcp` (MCP server over stdio)
-```
+**Early (0.1). ESP32-S3 with built-in USB-Serial-JTAG. Tested on macOS. Linux builds
+and passes CI, but is untested with a board and ships no udev rule. No Windows. Local
+only: no network access.**
 
 ## Usage
 
-Start `stellwerkd`, then use `stw`.
-
 ```sh
-stw discover                     # boards and who holds them
-B=3C:84:27:00:00:01              # a board's USB serial, from discover
-T=$(stw claim $B --ttl 10m --purpose "test fix")   # prints the lease token
+stellwerkd                              # in its own terminal: claims every connected board
+stw discover                            # list boards and who holds them
+B=3C:84:27:00:00:01                     # a board's USB serial number, from discover
+T=$(stw claim $B --purpose "test fix")  # take a 10-minute lease, keep its token
+# write an ESP-IDF build, then reset the board
 stw flash $B --token $T firmware.elf \
-  --bootloader bootloader.bin --partitions partitions.csv --app-partition ota_0
-stw monitor $B --token $T        # serial output; stdin lines go to the board
-stw release $B --token $T
+  --bootloader bootloader.bin --partitions partitions.csv --app-partition factory
+stw monitor $B --token $T               # serial output from now on; stdin goes to the board
+stw release $B --token $T               # free the board for the next claim
 ```
 
-### Agents (MCP)
+`stw monitor` shows output from the moment it starts. To see the boot log, leave it
+running in a second terminal, then flash or run `stw reset $B --token $T`.
 
-`stw mcp` serves MCP over stdio. Register it with Claude Code:
+`stw discover` prints one line per board: USB serial number, chip, state, lease.
+
+```
+3C:84:27:00:00:01  esp32s3  attached  -
+3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 593s)
+```
+
+## Install
+
+Needs Rust 1.95 or newer. On Linux, install the udev headers and `pkg-config` first
+(Debian/Ubuntu: `libudev-dev pkg-config`).
+
+```sh
+git clone https://github.com/PunzFlorian/stellwerk
+cd stellwerk
+cargo install --locked --path crates/stellwerkd
+cargo install --locked --path crates/stw
+```
+
+## How it works
+
+A Stellwerk (signal box) sets one route at a time, and its interlocking keeps two
+trains off the same track. Here the daemon `stellwerkd` is the signal box. It claims
+each board's USB serial port and JTAG interface, so `esptool`, `probe-rs` or a serial
+monitor can no longer open it. `stw` is a client: it talks to the daemon over a Unix
+socket at `$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
+`$XDG_RUNTIME_DIR` (Linux).
+
+To use a board, you take a lease. A lease has a holder, a purpose and a TTL of at
+most 10 minutes. `stw renew` extends it and never shortens it. `stw release` ends it.
+While a lease is live, every other claim fails with
+`busy, held by <holder> (<purpose>, expires in <n>s)`. Others can still read the
+serial output with `stw monitor <board>`, unless the lease was taken with `--private`.
+Leases do not survive a daemon restart.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `stw discover` | List boards, their state and their lease |
+| `stw claim` | Take a lease and print its token |
+| `stw renew` | Extend a lease |
+| `stw release` | End a lease |
+| `stw flash` | Flash an ESP-IDF build: bootloader, partition table, app; then reset |
+| `stw reset` | Reset the board |
+| `stw monitor` | Show serial output and send stdin lines, until Ctrl-C |
+| `stw detach`, `stw attach` | Let go of a free board for other tools, or take it back |
+
+`stw` with no arguments prints every command with its flags. `<board>` is the USB
+serial number from `stw discover`. Durations are `Ns` or `Nm`.
+`stellwerkd --attach manual` claims no board on its own; use `stw attach <board>`.
+
+For agents, `stw mcp` is an MCP server over stdio:
 
 ```sh
 claude mcp add stellwerk -- stw mcp --holder claude
 ```
 
-Tools: `list_boards`, `claim_board`, `release_board`, `flash`, `reset`,
-`serial_read`, `serial_write`. The server keeps lease tokens to itself and renews each
-lease while the agent uses its board. It releases a lease on `release_board`, after
-10 minutes without a tool call on that board, and when the client closes stdin. Others
-see the holder as `claude (mcp <pid>)`.
+## Troubleshooting
 
-`stw` with no arguments lists every command. Both find the socket in
-`$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
-`$XDG_RUNTIME_DIR`.
+`stellwerkd not reachable at <path> (is it running? set STELLWERK_SOCKET to use another socket)`:
+start `stellwerkd`, or point `STELLWERK_SOCKET` at the socket it uses.
 
-## Scope (v1)
+`board is held by another process`: another program has the board's serial port or
+JTAG interface open. Close it; the daemon claims the board once it is free.
 
-- ESP32 with built-in USB-Serial-JTAG, on macOS and Linux
-- Leases with TTL, renewal and holder info; dropped when the daemon restarts
-- Local only: HTTP+JSON over a Unix socket, plus MCP for agents
+`no live lease for this token`: the lease ran out or was released. Claim again.
+
+`lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
+lease. Run `stw renew`.
 
 ## License
 
