@@ -19,5 +19,9 @@ stellwerk-hw = { path = "../stellwerk-hw" }
 stellwerk-proto = { path = "../stellwerk-proto" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 
+[features]
+# Fake hardware (`stellwerkd::fake`), for tests in other crates.
+fake = []
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

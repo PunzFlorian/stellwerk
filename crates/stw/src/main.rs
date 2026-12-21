@@ -3,6 +3,8 @@
 //! A board is named by its USB serial, as `stw discover` lists it.
 
 mod client;
+#[cfg(test)]
+mod e2e;
 mod lease;
 mod mcp;
 mod monitor;

@@ -1,0 +1,130 @@
+//! Fake hardware for tests: devices, attach outcomes and serial input are set in a
+//! shared [`World`]. Nothing here touches USB.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::Timing;
+use crate::hw::{AttachError, Board, Hw, IdfImage, Result};
+
+/// Discovery timing fast enough for tests: unplugs show within about 10 ms.
+pub const TIMING: Timing = Timing {
+    backstop: Duration::from_millis(10),
+    held_retry: Duration::from_millis(10),
+    backoff_min: Duration::from_millis(1),
+    backoff_max: Duration::from_millis(10),
+};
+
+/// What a device does when the daemon attaches it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Behaviour {
+    Ok,
+    Held,
+    Unsupported,
+    /// Attach fails; the daemon keeps retrying.
+    Fail,
+}
+
+#[derive(Default)]
+pub struct World {
+    /// Connected devices: serial, key, behaviour on attach.
+    pub devices: Vec<(String, u32, Behaviour)>,
+    pub attaches: u32,
+    pub log: Vec<String>,
+    /// Bytes the board will "send" on its serial port.
+    pub input: VecDeque<u8>,
+    /// The next flash fails.
+    pub fail_flash: bool,
+}
+
+/// The fake [`Hw`]; clones share one [`World`].
+#[derive(Clone, Default)]
+pub struct Fake(Arc<Mutex<World>>);
+
+impl Fake {
+    /// Survives a poisoned lock: a failed assert holding it must not abort the test
+    /// binary from `FakeBoard::drop`.
+    pub fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Hw for Fake {
+    type Key = u32;
+
+    fn scan(&self) -> Result<Vec<(String, u32)>> {
+        Ok(self
+            .world()
+            .devices
+            .iter()
+            .map(|(s, k, _)| (s.clone(), *k))
+            .collect())
+    }
+
+    fn attach(&self, key: u32) -> std::result::Result<Box<dyn Board>, AttachError> {
+        let mut w = self.world();
+        let behaviour = w.devices.iter().find(|d| d.1 == key).ok_or("gone")?.2;
+        match behaviour {
+            Behaviour::Held => Err(AttachError::HeldElsewhere),
+            Behaviour::Unsupported => Err(AttachError::Unsupported("IDCODE [0x00005c25]".into())),
+            Behaviour::Fail => Err("no CDC port".into()),
+            Behaviour::Ok => {
+                w.attaches += 1;
+                Ok(Box::new(FakeBoard(self.clone())))
+            }
+        }
+    }
+}
+
+pub struct FakeBoard(Fake);
+
+impl Drop for FakeBoard {
+    fn drop(&mut self) {
+        self.0.world().log.push("released".into());
+    }
+}
+
+impl Board for FakeBoard {
+    fn flash(&mut self, image: &IdfImage) -> Result<()> {
+        let mut w = self.0.world();
+        if std::mem::take(&mut w.fail_flash) {
+            return Err("usb transfer failed".into());
+        }
+        w.log.push(format!("flash {}", image.elf.display()));
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.0.world().log.push("reset".into());
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut w = self.0.world();
+        if w.input.is_empty() {
+            drop(w);
+            std::thread::sleep(Duration::from_millis(2));
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = buf.len().min(w.input.len());
+        for (b, i) in buf.iter_mut().zip(w.input.drain(..n)) {
+            *b = i;
+        }
+        Ok(n)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(data).into_owned();
+        self.0.world().log.push(format!("write {text}"));
+        Ok(())
+    }
+
+    fn clear_input(&mut self) -> io::Result<()> {
+        let mut w = self.0.world();
+        w.input.clear();
+        w.log.push("clear input".into());
+        Ok(())
+    }
+}

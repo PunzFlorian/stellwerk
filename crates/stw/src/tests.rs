@@ -362,7 +362,7 @@ async fn no_daemon_is_a_transport_error() {
 }
 
 /// An MCP client talking JSON-RPC lines to an [`mcp::Server`] over an in-memory pipe.
-struct McpClient {
+pub(crate) struct McpClient {
     tx: tokio::io::DuplexStream,
     rx: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
     id: u64,
@@ -371,7 +371,7 @@ struct McpClient {
 }
 
 impl McpClient {
-    async fn start(c: Client, idle: Duration) -> Self {
+    pub(crate) async fn start(c: Client, idle: Duration) -> Self {
         // One pipe per direction, so dropping `tx` is EOF on the server's stdin.
         let (tx, stdin) = tokio::io::duplex(1 << 16);
         let (stdout, rx) = tokio::io::duplex(1 << 16);
@@ -404,7 +404,7 @@ impl McpClient {
         self.tx.write_all(line.as_bytes()).await.unwrap();
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn request(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let id = self.id;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
@@ -416,7 +416,7 @@ impl McpClient {
     }
 
     /// Calls a tool; returns its JSON result, or Err with its error body.
-    async fn call(&mut self, tool: &str, args: Value) -> Result<Value, Value> {
+    pub(crate) async fn call(&mut self, tool: &str, args: Value) -> Result<Value, Value> {
         let r = self
             .request("tools/call", json!({"name": tool, "arguments": args}))
             .await;
@@ -429,7 +429,7 @@ impl McpClient {
     }
 
     /// Closes stdin and waits until the server has stopped.
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         drop(self.tx);
         self.server.await.unwrap();
     }
