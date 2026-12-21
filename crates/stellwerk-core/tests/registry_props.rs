@@ -242,7 +242,7 @@ impl World {
             }
             Op::Renew { board, token, ttl } => {
                 let (i, t) = self.token(token);
-                let before = self.lease_left(board);
+                let before = self.reg_left(board);
                 let r = self.reg.renew(BOARDS[board], &t, ms(ttl), self.at());
                 let mine = self.mine(board, i);
                 let want = if ttl == 0 || ttl > MAX_TTL_MS {
@@ -256,7 +256,7 @@ impl World {
                 if let (Some(l), Out::Ok) = (mine, want) {
                     let expires_at = l.expires_at.max(self.now + ttl);
                     self.model[board].lease = Some(Lease { expires_at, ..l });
-                    let after = self.lease_left(board);
+                    let after = self.reg_left(board);
                     assert!(after >= before, "renew shortened {before:?} to {after:?}");
                 }
             }
@@ -313,6 +313,14 @@ impl World {
         self.model[board]
             .live(self.now)
             .filter(|l| Some(l.token) == i)
+    }
+
+    /// Time left on `board`'s live lease, as the registry reports it.
+    fn reg_left(&self, board: usize) -> Duration {
+        let status = self.reg.status(BOARDS[board], self.at());
+        status
+            .and_then(|s| s.lease)
+            .map_or(Duration::ZERO, |l| l.expires_in)
     }
 
     fn lease_left(&self, board: usize) -> Duration {
