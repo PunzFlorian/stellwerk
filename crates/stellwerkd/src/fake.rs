@@ -18,7 +18,6 @@ pub const TIMING: Timing = Timing {
 };
 
 /// What a device does when the daemon attaches it.
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Behaviour {
     Ok,
