@@ -348,6 +348,10 @@ async fn mcp_against_daemon() {
     );
     let boards = m.call("list_boards", json!({})).await.unwrap();
     assert_eq!(boards[0]["claimed_here"], true);
+    // The board thread drops input from before the private lease on its next loop;
+    // wait for it, so it cannot race the flash or eat output sent later.
+    let cleared = || async { d.fake.world().log.iter().any(|e| e == "clear input") };
+    until(cleared).await;
 
     // Another agent finds it busy, sees who holds it and why, and cannot read it.
     let mut other = McpClient::start(d.c.clone(), mcp::IDLE).await;
