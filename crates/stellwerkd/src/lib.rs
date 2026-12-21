@@ -1,0 +1,86 @@
+//! The daemon as a library: [`serve`] runs it on any [`Hw`], so the binary runs it on
+//! USB and tests on [`fake`] hardware.
+
+mod api;
+mod daemon;
+mod error;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+pub mod hw;
+mod ring;
+#[cfg(test)]
+mod tests;
+
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+
+use tokio::net::UnixListener;
+
+pub use daemon::Timing;
+use daemon::{Event, Shared};
+use hw::Hw;
+
+/// Serve the API on `listener` until `stop` completes, then let running requests
+/// finish (a flash included) and drop every board. `usb_watch` rescans on USB hotplug
+/// events; without it, discovery rescans every `timing.backstop`.
+pub async fn serve<H: Hw>(
+    listener: UnixListener,
+    hw: H,
+    timing: Timing,
+    auto: bool,
+    usb_watch: bool,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let (events_tx, events_rx) = mpsc::channel();
+    let shared = Arc::new(Shared::new(events_tx.clone()));
+    let discovery = daemon::spawn_discovery(hw, shared.clone(), events_rx, timing, auto);
+    if usb_watch {
+        watch_usb(events_tx.clone());
+    }
+
+    let stop_shared = shared.clone();
+    tokio::spawn(async move {
+        stop.await;
+        stop_shared.shutdown.send_replace(true);
+    });
+
+    let mut stopped = shared.shutdown.subscribe();
+    let served = axum::serve(listener, api::router(shared.clone()))
+        .with_graceful_shutdown(async move {
+            let _ = stopped.wait_for(|s| *s).await;
+        })
+        .await;
+    // Requests have finished, a running flash included. Now drop every board.
+    let _ = events_tx.send(Event::Shutdown);
+    let _ = tokio::task::spawn_blocking(move || discovery.join()).await;
+    served
+}
+
+/// Rescan on every USB hotplug event. The discovery thread also rescans every 2 s, which
+/// covers events nusb drops.
+fn watch_usb(events: mpsc::Sender<Event>) {
+    std::thread::spawn(move || {
+        let watch = match nusb::watch_devices() {
+            Ok(w) => w,
+            Err(e) => return eprintln!("usb hotplug watch unavailable ({e}); polling only"),
+        };
+        for _ in futures_lite::stream::block_on(watch) {
+            if events.send(Event::Rescan).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Remove a socket file left by a dead daemon. Only a refused connect proves it is dead;
+/// if anything answers, or the path is something else, leave it and fail.
+pub fn remove_stale_socket(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(format!("another daemon answers on {}", path.display()).into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(std::fs::remove_file(path)?),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
