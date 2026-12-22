@@ -2,7 +2,7 @@
 //! hardware. Nothing here touches USB.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -33,31 +33,33 @@ fn start(devices: &[(&str, u32, Behaviour)], auto: bool) -> Daemon {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("stw-e2e-{}-{n}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let fake = Fake::default();
     fake.world().devices = devices
         .iter()
         .map(|(s, k, b)| (s.to_string(), *k, *b))
         .collect();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(stellwerkd::serve(
-        listener,
-        fake.clone(),
-        TIMING,
-        auto,
-        false,
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let (stop, served) = run(&path, &fake, auto);
     Daemon {
         c: Client::new(path.clone()).unwrap(),
         fake,
         path,
-        stop: Some(stop),
+        stop,
         served,
     }
+}
+
+type Running = (Option<oneshot::Sender<()>>, JoinHandle<std::io::Result<()>>);
+
+/// Serve stellwerkd on a fresh socket at `path`.
+fn run(path: &Path, fake: &Fake, auto: bool) -> Running {
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let served = stellwerkd::serve(listener, fake.clone(), TIMING, auto, false, stopped);
+    (Some(stop), tokio::spawn(served))
 }
 
 impl Daemon {
@@ -90,6 +92,16 @@ impl Daemon {
         let _ = self.stop.take().unwrap().send(());
         let served = tokio::time::timeout(DEADLINE, &mut self.served).await;
         served.unwrap().unwrap().unwrap();
+    }
+
+    /// Stop the daemon and start a new one on the same socket and hardware; every lease
+    /// is gone.
+    async fn restart(&mut self) {
+        // The MCP server renews right after a claim; let that finish first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.shutdown().await;
+        (self.stop, self.served) = run(&self.path, &self.fake, true);
+        self.wait_attached(B).await;
     }
 }
 
@@ -412,4 +424,60 @@ async fn mcp_reports_an_idle_lease_lost() {
     m.call("claim_board", claim).await.unwrap();
     m.close().await;
     assert!(d.board(B).await.unwrap().lease.is_none());
+}
+
+#[tokio::test]
+async fn mcp_claims_again_after_a_daemon_restart() {
+    let mut d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let mut m = McpClient::start(d.c.clone(), mcp::IDLE).await;
+    let b = json!({"board": B});
+    let claim = json!({"board": B, "purpose": "x"});
+    m.call("claim_board", claim.clone()).await.unwrap();
+    d.restart().await;
+    let e = m.call("reset", b.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "not_held");
+    m.call("claim_board", claim.clone()).await.unwrap();
+    m.call("reset", b.clone()).await.unwrap();
+
+    // Two claims at once share the new lease; neither finds the other's busy.
+    d.restart().await;
+    for r in m.call_twice("claim_board", claim.clone()).await {
+        r.unwrap();
+    }
+    m.call("reset", b.clone()).await.unwrap();
+
+    // Someone else was faster: the claim names them, and the old lease is forgotten.
+    d.restart().await;
+    d.claim("bob", ReadPolicy::Public, 60).await.unwrap();
+    let e = m.call("claim_board", claim).await.unwrap_err();
+    assert_eq!(
+        (&e["code"], &e["lease"]["holder"]),
+        (&json!("busy"), &json!("bob"))
+    );
+    let e = m.call("reset", b).await.unwrap_err();
+    assert_eq!(e["code"], "not_claimed");
+    m.close().await;
+}
+
+#[tokio::test]
+async fn mcp_refuses_private_on_a_public_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let mut m = McpClient::start(d.c.clone(), mcp::IDLE).await;
+    let public = json!({"board": B, "purpose": "x"});
+    let private = json!({"board": B, "purpose": "y", "private": true});
+    m.call("claim_board", public.clone()).await.unwrap();
+    let e = m.call("claim_board", private.clone()).await.unwrap_err();
+    assert_eq!(e["code"], "already_claimed");
+    // The lease is still there, unchanged.
+    let l = d.board(B).await.unwrap().lease.unwrap();
+    assert_eq!((l.read, &*l.purpose), (ReadPolicy::Public, "x"));
+
+    m.call("release_board", json!({"board": B})).await.unwrap();
+    m.call("claim_board", private).await.unwrap();
+    // Leaving `private` out keeps a private lease private.
+    let r = m.call("claim_board", public).await.unwrap();
+    assert_eq!(r["lease"]["read"], "private");
+    m.close().await;
 }
