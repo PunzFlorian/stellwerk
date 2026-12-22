@@ -25,6 +25,8 @@ pub enum Behaviour {
     Unsupported,
     /// Attach fails; the daemon keeps retrying.
     Fail,
+    /// Attach panics.
+    Panic,
 }
 
 #[derive(Default)]
@@ -75,6 +77,7 @@ impl Hw for Fake {
         match behaviour {
             Behaviour::Held => Err(AttachError::HeldElsewhere),
             Behaviour::Unsupported => Err(AttachError::Unsupported("IDCODE [0x00005c25]".into())),
+            Behaviour::Panic => panic!("fake attach panic"),
             Behaviour::Fail => Err("no CDC port".into()),
             Behaviour::Ok => {
                 w.attaches += 1;

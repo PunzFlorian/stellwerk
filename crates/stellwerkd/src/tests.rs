@@ -319,6 +319,19 @@ async fn panic_in_flash_answers_and_reattaches() {
 }
 
 #[tokio::test]
+async fn panic_in_attach_does_not_stop_discovery() {
+    let d = start(&[(B, 1, Behaviour::Panic)], false);
+    d.wait_state(B, "detached").await;
+    let uri = format!("/boards/{B}/attach");
+    let (s, v) = d.json(Method::POST, &uri, None, None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["message"], "attach failed: panicked: fake attach panic");
+    // Discovery still runs and retries.
+    d.fake.world().devices[0].2 = Behaviour::Ok;
+    d.wait_state(B, "attached").await;
+}
+
+#[tokio::test]
 async fn write_timeout_keeps_the_board() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;

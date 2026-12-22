@@ -5,6 +5,7 @@
 //! and reads serial output in between. The registry, the board list and the serial rings
 //! sit behind one std Mutex; `Instant::now()` is read only while holding it.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -299,7 +300,10 @@ impl<H: Hw> Discovery<H> {
             Kind::Waiting { backoff, .. } => backoff,
         };
         let now = Instant::now();
-        match self.hw.attach(dev.key) {
+        // A panic here would end discovery for every board.
+        let attached = catch_unwind(AssertUnwindSafe(|| self.hw.attach(dev.key)))
+            .unwrap_or_else(|p| Err(panicked(&*p).into()));
+        match attached {
             Ok(board) => {
                 self.generation += 1;
                 let (tx, rx) = mpsc::channel();
@@ -480,14 +484,16 @@ fn board_thread(
 fn caught<T, E: ToString>(f: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r.map_err(|e| e.to_string()),
-        Err(p) => {
-            let message = p
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| p.downcast_ref::<&str>().copied());
-            Err(format!("panicked: {}", message.unwrap_or("no message")))
-        }
+        Err(p) => Err(panicked(&*p)),
     }
+}
+
+fn panicked(payload: &(dyn Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    format!("panicked: {}", message.unwrap_or("no message"))
 }
 
 /// Serve one board until it is told to quit. An `Err` is a hardware error.

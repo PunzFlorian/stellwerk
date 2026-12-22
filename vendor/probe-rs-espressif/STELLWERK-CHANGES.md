@@ -11,6 +11,7 @@ commit after it holds this change.
   `ProtocolHandler::new_from_interface`, which takes an already claimed
   `nusb::Interface` and runs the same setup on it. It does not clear endpoint halts:
   on macOS `clear_halt` timed out (0xe00002d6) on every second reuse.
+  `new_from_claimed` returns a failed USB write as an error; it used to panic.
 - `src/espusbjtag/mod.rs`: added `EspUsbJtag::from_interface`.
 
 Why: a probe-rs `Session` owns its probe and releases the USB interface when dropped,
