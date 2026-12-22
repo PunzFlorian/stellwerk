@@ -282,8 +282,8 @@ impl World {
                 } else {
                     match self.model[board].live(self.now) {
                         Some(l) if i.flatten() == Some(l.token) => Out::Ok,
-                        Some(l) => self.busy(l),
-                        None => Out::NotHeld,
+                        Some(l) if token.is_none() => self.busy(l),
+                        _ => Out::NotHeld,
                     }
                 };
                 assert_eq!(out(r), want, "check");
@@ -298,7 +298,8 @@ impl World {
                     Out::Absent
                 } else {
                     match self.model[board].live(self.now) {
-                        Some(l) if l.private && i.flatten() != Some(l.token) => self.busy(l),
+                        Some(l) if l.private && token.is_none() => self.busy(l),
+                        Some(l) if l.private && i.flatten() != Some(l.token) => Out::NotHeld,
                         _ => Out::Ok,
                     }
                 };

@@ -91,7 +91,8 @@ start `stellwerkd`, or point `STELLWERK_SOCKET` at the socket it uses.
 `board is held by another process`: another program has the board's serial port or
 JTAG interface open. Close it; the daemon claims the board once it is free.
 
-`no live lease for this token`: the lease ran out or was released. Claim again.
+`no live lease for this token`: the lease ran out or was released, or the token is
+wrong. Claim again; if someone else has the board by now, the claim says who.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.

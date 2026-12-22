@@ -206,8 +206,7 @@ async fn wrong_and_stale_tokens_are_refused() {
             ("not_held", "no live lease for this token")
         );
     };
-    // A command with a wrong token finds the board busy; renew and release only say no.
-    assert_eq!(api(d.c.reset(B, &wrong).await.unwrap_err()).code, "busy");
+    not_held(d.c.reset(B, &wrong).await.unwrap_err());
     not_held(d.c.renew(B, &wrong, 60).await.unwrap_err());
     not_held(d.c.release(B, &wrong).await.unwrap_err());
 
@@ -217,14 +216,14 @@ async fn wrong_and_stale_tokens_are_refused() {
     not_held(d.c.write_serial(B, &t, b"x".to_vec()).await.unwrap_err());
     not_held(d.c.release(B, &t).await.unwrap_err());
     // The stale token stays dead after someone else claims.
-    d.claim("agent-2", ReadPolicy::Public, 600).await.unwrap();
+    d.claim("agent-2", ReadPolicy::Private, 600).await.unwrap();
     not_held(d.c.renew(B, &t, 60).await.unwrap_err());
-    let e = api(d.c.reset(B, &t).await.unwrap_err());
-    assert_eq!(
-        (e.code.as_str(), e.lease.unwrap().holder.as_str()),
-        ("busy", "agent-2")
-    );
-    assert!(d.fake.world().log.is_empty());
+    not_held(d.c.reset(B, &t).await.unwrap_err());
+    not_held(d.c.flash(B, &t, &image()).await.unwrap_err());
+    not_held(d.c.write_serial(B, &t, b"x".to_vec()).await.unwrap_err());
+    not_held(d.c.read_serial(B, Some(&t), 0, 0).await.unwrap_err());
+    // Nothing reached the board but the private claim's input flush.
+    assert!(d.fake.world().log.iter().all(|e| e == "clear input"));
 }
 
 #[tokio::test]

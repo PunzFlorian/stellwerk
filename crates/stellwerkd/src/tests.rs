@@ -163,9 +163,8 @@ async fn auto_attach_claim_flash_and_auth() {
     let (s, v) = d.flash(Some(&"0".repeat(32))).await;
     assert_eq!(
         (s, v["code"].as_str()),
-        (StatusCode::CONFLICT, Some("busy"))
+        (StatusCode::FORBIDDEN, Some("not_held"))
     );
-    assert_eq!(v["lease"]["holder"], "agent-1");
 
     let reset = format!("/boards/{B}/reset");
     assert_eq!(
