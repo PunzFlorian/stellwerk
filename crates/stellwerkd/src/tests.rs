@@ -319,6 +319,24 @@ async fn panic_in_flash_answers_and_reattaches() {
 }
 
 #[tokio::test]
+async fn write_timeout_keeps_the_board() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().block_write = true;
+    let serial = format!("/boards/{B}/serial");
+    let (s, v) = d
+        .json(Method::POST, &serial, Some(&token), Some(json!("help")))
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::GATEWAY_TIMEOUT, Some("write_timeout"))
+    );
+    d.reset_works(&token).await;
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
 async fn panic_outside_a_command_reattaches() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;

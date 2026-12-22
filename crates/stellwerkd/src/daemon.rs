@@ -555,15 +555,24 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
         let _ = cmd.reply.send(Err(e));
         return Ok(());
     }
-    let result = match &cmd.op {
+    // Outer error: the hardware failed. Inner: refused, the board is fine.
+    let result: Result<Result<(), ApiError>, String> = match &cmd.op {
         Op::Flash(image) => {
-            caught(|| board.flash(image)).map_err(|e| format!("flash state unknown: {e}"))
+            caught(|| board.flash(image).map(Ok)).map_err(|e| format!("flash state unknown: {e}"))
         }
-        Op::Reset => caught(|| board.reset()).map_err(|e| format!("reset failed: {e}")),
-        Op::Write(data) => {
-            caught(|| board.write(data)).map_err(|e| format!("serial write failed: {e}"))
-        }
+        Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
+        Op::Write(data) => caught(|| match board.write(data) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Ok(Err(ApiError::write_timeout()))
+            }
+            r => r.map(Ok),
+        })
+        .map_err(|e| format!("serial write failed: {e}")),
     };
-    let _ = cmd.reply.send(result.clone().map_err(ApiError::hardware));
-    result
+    let (reply, end) = match result {
+        Ok(reply) => (reply, Ok(())),
+        Err(e) => (Err(ApiError::hardware(e.clone())), Err(e)),
+    };
+    let _ = cmd.reply.send(reply);
+    end
 }

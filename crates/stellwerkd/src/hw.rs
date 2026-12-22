@@ -1,6 +1,6 @@
 //! The daemon's view of the hardware, so tests can run it on a fake.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::time::Duration;
 
 use stellwerk_hw::Esp32Board;
@@ -12,6 +12,8 @@ pub trait Board: Send {
     fn reset(&mut self) -> Result<()>;
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    /// Send serial input, waiting a bounded time; `TimedOut` means the firmware did not
+    /// take all of it and the rest was dropped.
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Drop serial input the OS has buffered but the daemon has not read yet.
     fn clear_input(&mut self) -> io::Result<()>;
@@ -56,8 +58,7 @@ impl Board for Esp32Board {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        self.cdc.write_all(data)?;
-        self.cdc.flush()
+        Esp32Board::write(self, data)
     }
 
     fn clear_input(&mut self) -> io::Result<()> {

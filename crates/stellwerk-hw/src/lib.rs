@@ -4,6 +4,8 @@
 //! [`scan`] and [`Esp32Board::attach`].
 
 use std::collections::HashSet;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -14,13 +16,17 @@ use probe_rs::probe::{JtagAccess, Probe};
 use probe_rs::{Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use probe_rs_espressif::image_format::IdfLoader;
-use serialport::{SerialPort, SerialPortType};
+use serialport::{ClearBuffer, SerialPort, SerialPortType, TTYPort};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
 const ESPRESSIF_VID: u16 = 0x303a;
 const USB_SERIAL_JTAG_PID: u16 = 0x1001;
+
+/// How long the firmware may take to accept one serial write. The board thread does
+/// nothing else meanwhile.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// ESP-IDF image layout for a flash: second-stage bootloader, partition table and the
 /// app partition the ELF goes to.
@@ -43,7 +49,7 @@ pub struct Esp32Board {
     device: nusb::Device,
     // Each session gets a clone; the OS claim ends only when this one drops too.
     jtag: nusb::Interface,
-    pub cdc: Box<dyn SerialPort>,
+    pub cdc: TTYPort,
     pub cdc_path: String,
 }
 
@@ -187,8 +193,13 @@ impl Esp32Board {
     }
 
     /// Drop CDC input the OS has buffered but nobody has read yet.
-    pub fn clear_input(&mut self) -> std::io::Result<()> {
-        Ok(self.cdc.clear(serialport::ClearBuffer::Input)?)
+    pub fn clear_input(&mut self) -> io::Result<()> {
+        Ok(self.cdc.clear(ClearBuffer::Input)?)
+    }
+
+    /// Send `data` to the CDC port. `TimedOut`: the firmware did not take all of it.
+    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        write_within(&mut self.cdc, data, WRITE_TIMEOUT)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -222,7 +233,7 @@ fn read_idcodes(device: &nusb::Device, jtag: &nusb::Interface) -> Result<Vec<u32
 
 /// Find and open the CDC port of the board with USB serial `serial`. Not found is
 /// `Io(NotFound)`; a port another process holds is `NoDevice`.
-fn open_cdc(serial: &str) -> serialport::Result<(Box<dyn SerialPort>, String)> {
+fn open_cdc(serial: &str) -> serialport::Result<(TTYPort, String)> {
     let path = serialport::available_ports()?
         .into_iter()
         .find(|p| {
@@ -241,8 +252,50 @@ fn open_cdc(serial: &str) -> serialport::Result<(Box<dyn SerialPort>, String)> {
     // dropping any clone runs TIOCNXCL and ends exclusivity for the whole tty.
     let cdc = serialport::new(&path, 115_200)
         .timeout(Duration::from_millis(100))
-        .open()?;
+        .open_native()?;
+    set_nonblocking(&cdc)?;
     Ok((cdc, path))
+}
+
+/// serialport opens the tty blocking, so a write larger than the free buffer space would
+/// ignore the port's timeout.
+fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
+    let fd = port.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `port` keeps open.
+    let ok = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Write `data` to a non-blocking `port` and wait until the OS has passed it on, for at
+/// most about `limit`. On a timeout the rest is dropped, so it cannot reach the board
+/// later. Not `flush()`: that is tcdrain, which has no timeout.
+fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Result<()> {
+    use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    let deadline = Instant::now() + limit;
+    loop {
+        if !data.is_empty() {
+            match port.write(data) {
+                Ok(n) => data = &data[n..],
+                Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                Err(e) => return Err(e),
+            }
+        } else if port.bytes_to_write()? == 0 {
+            return Ok(());
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if Instant::now() >= deadline {
+            port.clear(ClearBuffer::Output)?;
+            return Err(TimedOut.into());
+        }
+    }
 }
 
 /// Every flash goes through here. The esp32s3 flash algorithm erases 64 KiB sectors, so
@@ -271,6 +324,43 @@ mod tests {
     fn parse_idcodes_s3_two_taps_then_fill() {
         let bits = bits_of(&[(ESP32S3_IDCODE, 32), (ESP32S3_IDCODE, 32), (u32::MAX, 32)]);
         assert_eq!(parse_idcodes(&bits), [ESP32S3_IDCODE, ESP32S3_IDCODE]);
+    }
+
+    /// More than any OS buffers for a pty.
+    const LARGE: usize = 1 << 20;
+
+    fn pty() -> (TTYPort, TTYPort) {
+        let (mut far, mut port) = TTYPort::pair().unwrap();
+        for p in [&mut far, &mut port] {
+            p.set_timeout(Duration::from_millis(100)).unwrap();
+        }
+        set_nonblocking(&port).unwrap();
+        (far, port)
+    }
+
+    #[test]
+    fn write_nobody_reads_times_out() {
+        let (_far, mut port) = pty();
+        let start = Instant::now();
+        let e = write_within(&mut port, &vec![b'x'; LARGE], Duration::from_millis(300));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(port.bytes_to_write().unwrap(), 0);
+    }
+
+    #[test]
+    fn write_arrives_complete() {
+        use std::io::Read;
+        let (mut far, mut port) = pty();
+        let reader = std::thread::spawn(move || {
+            let (mut got, mut buf) = (0, [0; 4096]);
+            while got < LARGE {
+                got += far.read(&mut buf).unwrap();
+            }
+            got
+        });
+        write_within(&mut port, &vec![b'x'; LARGE], Duration::from_secs(20)).unwrap();
+        assert_eq!(reader.join().unwrap(), LARGE);
     }
 
     #[test]

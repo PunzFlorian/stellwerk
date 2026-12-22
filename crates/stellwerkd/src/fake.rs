@@ -39,6 +39,8 @@ pub struct World {
     pub fail_flash: bool,
     /// The next flash panics.
     pub panic_flash: bool,
+    /// The next serial write times out.
+    pub block_write: bool,
     /// The next serial read panics.
     pub panic_read: bool,
 }
@@ -127,7 +129,11 @@ impl Board for FakeBoard {
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         let text = String::from_utf8_lossy(data).into_owned();
-        self.0.world().log.push(format!("write {text}"));
+        let mut w = self.0.world();
+        if std::mem::take(&mut w.block_write) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        w.log.push(format!("write {text}"));
         Ok(())
     }
 

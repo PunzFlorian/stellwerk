@@ -50,6 +50,14 @@ impl ApiError {
         )
     }
 
+    pub fn write_timeout() -> Self {
+        Self::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "write_timeout",
+            "serial write timed out, part of it may have arrived: the firmware is not reading its console",
+        )
+    }
+
     pub fn lease_expiring(left: Duration) -> Self {
         Self::new(
             StatusCode::CONFLICT,
