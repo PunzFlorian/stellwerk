@@ -291,8 +291,9 @@ fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
 }
 
 /// Write `data` to a non-blocking `port` and wait until the OS has passed it on, for at
-/// most about `limit`. On a timeout the rest is dropped, so it cannot reach the board
-/// later. Not `flush()`: that is tcdrain, which has no timeout.
+/// most about `limit`. On a timeout the tty's queue is dropped, but not what the USB
+/// driver already took: on macOS about 3 KB reached the firmware after its next reset.
+/// Not `flush()`: that is tcdrain, which has no timeout.
 fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Result<()> {
     use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     let deadline = Instant::now() + limit;

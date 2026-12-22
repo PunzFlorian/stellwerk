@@ -54,7 +54,7 @@ impl ApiError {
         Self::new(
             StatusCode::GATEWAY_TIMEOUT,
             "write_timeout",
-            "serial write timed out, part of it may have arrived: the firmware is not reading its console",
+            "serial write timed out, part of it may still arrive: the firmware is not reading its console",
         )
     }
 

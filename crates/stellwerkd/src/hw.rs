@@ -15,7 +15,7 @@ pub trait Board: Send {
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     /// Send serial input, waiting a bounded time; `TimedOut` means the firmware did not
-    /// take all of it and the rest was dropped.
+    /// take all of it; what the OS already sent to its USB driver may still arrive.
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Drop serial input the OS has buffered but the daemon has not read yet.
     fn clear_input(&mut self) -> io::Result<()>;
