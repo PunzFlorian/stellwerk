@@ -117,10 +117,7 @@ fn stale_token_after_reclaim_refused() {
     let (mut r, t0) = reg();
     let old = claim(&mut r, "a", ReadPolicy::Public, 1, t0);
     claim(&mut r, "b", ReadPolicy::Public, 2, t0 + TTL);
-    assert_eq!(
-        busy_holder(r.check(B, Some(&old), t0 + TTL).map(drop).unwrap_err()),
-        "b"
-    );
+    assert_eq!(r.check(B, Some(&old), t0 + TTL), Err(LeaseError::NotHeld));
 }
 
 #[test]
@@ -260,16 +257,13 @@ fn read_public_lease_ok_without_token() {
 }
 
 #[test]
-fn read_private_lease_busy_for_others_ok_for_holder() {
+fn read_private_lease_refused_for_others_ok_for_holder() {
     let (mut r, t0) = reg();
     let tok = claim(&mut r, "a", ReadPolicy::Private, 1, t0);
     assert_eq!(r.can_read(B, Some(&tok), t0), Ok(()));
     assert_eq!(busy_holder(r.can_read(B, None, t0).unwrap_err()), "a");
     let other = Token::from_bytes([9; 16]);
-    assert_eq!(
-        busy_holder(r.can_read(B, Some(&other), t0).unwrap_err()),
-        "a"
-    );
+    assert_eq!(r.can_read(B, Some(&other), t0), Err(LeaseError::NotHeld));
 }
 
 #[test]

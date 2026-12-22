@@ -222,7 +222,8 @@ impl Registry {
     }
 
     /// Gate for every mutating operation (flash, reset, serial write). Returns the time
-    /// left on the caller's lease.
+    /// left on the caller's lease. A token that does not match is `NotHeld`, whoever
+    /// holds the board now; `Busy` is only for a call without a token.
     pub fn check(
         &self,
         id: &str,
@@ -235,13 +236,13 @@ impl Registry {
         }
         match slot.live(now) {
             Some(l) if Some(&l.token) == token => Ok(l.expires_at - now),
-            Some(l) => Err(LeaseError::Busy(l.info(now))),
-            None => Err(LeaseError::NotHeld),
+            Some(l) if token.is_none() => Err(LeaseError::Busy(l.info(now))),
+            _ => Err(LeaseError::NotHeld),
         }
     }
 
     /// Gate for reading serial output: open unless a live Private lease is held by
-    /// someone else.
+    /// someone else. Then a token that does not match is `NotHeld`, no token is `Busy`.
     pub fn can_read(
         &self,
         id: &str,
@@ -254,7 +255,10 @@ impl Registry {
         }
         match slot.live(now) {
             Some(l) if l.read == ReadPolicy::Private && Some(&l.token) != token => {
-                Err(LeaseError::Busy(l.info(now)))
+                Err(match token {
+                    Some(_) => LeaseError::NotHeld,
+                    None => LeaseError::Busy(l.info(now)),
+                })
             }
             _ => Ok(()),
         }
