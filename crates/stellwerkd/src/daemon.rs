@@ -563,9 +563,11 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     }
     // Outer error: the hardware failed. Inner: refused, the board is fine.
     let result: Result<Result<(), ApiError>, String> = match &cmd.op {
-        Op::Flash(image) => {
-            caught(|| board.flash(image).map(Ok)).map_err(|e| format!("flash state unknown: {e}"))
-        }
+        Op::Flash(image) => match caught(|| board.check_image(image)) {
+            Err(e) => Ok(Err(ApiError::bad_request(format!("bad image: {e}")))),
+            Ok(()) => caught(|| board.flash(image).map(Ok))
+                .map_err(|e| format!("flash state unknown: {e}")),
+        },
         Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
         Op::Write(data) => caught(|| match board.write(data) {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {

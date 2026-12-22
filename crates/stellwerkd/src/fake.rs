@@ -37,6 +37,8 @@ pub struct World {
     pub log: Vec<String>,
     /// Bytes the board will "send" on its serial port.
     pub input: VecDeque<u8>,
+    /// The next flash is refused for a bad file.
+    pub bad_image: bool,
     /// The next flash fails.
     pub fail_flash: bool,
     /// The next flash panics.
@@ -96,6 +98,13 @@ impl Drop for FakeBoard {
 }
 
 impl Board for FakeBoard {
+    fn check_image(&self, image: &IdfImage) -> Result<()> {
+        if std::mem::take(&mut self.0.world().bad_image) {
+            return Err(format!("{}: not found", image.bootloader.display()).into());
+        }
+        Ok(())
+    }
+
     fn flash(&mut self, image: &IdfImage) -> Result<()> {
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {

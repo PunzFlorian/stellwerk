@@ -332,6 +332,26 @@ async fn panic_in_attach_does_not_stop_discovery() {
 }
 
 #[tokio::test]
+async fn bad_image_is_refused_before_the_board_is_touched() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().bad_image = true;
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(
+        (s, v["code"].as_str(), v["message"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("bad_request"),
+            Some("bad image: /fw/bl.bin: not found")
+        )
+    );
+    assert!(d.fake.world().log.is_empty());
+    d.reset_works(&token).await;
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
 async fn write_timeout_keeps_the_board() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;

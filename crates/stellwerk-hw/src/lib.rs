@@ -206,19 +206,36 @@ impl Esp32Board {
         self.with_session(|s| Ok(s.core(0)?.reset()?))
     }
 
+    /// Check the files of `image` without touching the board. Like espflash, it panics on
+    /// some broken files.
+    pub fn check_image(&self, image: &IdfImage) -> Result<()> {
+        check_image(&self.chip, image)
+    }
+
     /// Write `image` and reset. Touches only the sectors the image covers.
     pub fn flash(&mut self, image: &IdfImage) -> Result<()> {
         self.with_session(|s| {
-            let loader = IdfLoader {
-                bootloader: Some(image.bootloader.clone()),
-                partition_table: Some(image.partition_table.clone()),
-                target_app_partition: Some(image.app_partition.clone()),
-                ..Default::default()
-            };
-            download(s, &image.elf, loader)?;
+            download(s, &image.elf, loader(image))?;
             Ok(s.core(0)?.reset()?)
         })
     }
+}
+
+fn loader(image: &IdfImage) -> IdfLoader {
+    IdfLoader {
+        bootloader: Some(image.bootloader.clone()),
+        partition_table: Some(image.partition_table.clone()),
+        target_app_partition: Some(image.app_partition.clone()),
+        ..Default::default()
+    }
+}
+
+fn check_image(chip: &str, image: &IdfImage) -> Result<()> {
+    // espflash does not name the file it cannot read.
+    for p in [&image.elf, &image.bootloader, &image.partition_table] {
+        std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    loader(image).check(chip, &std::fs::read(&image.elf)?)
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -361,6 +378,98 @@ mod tests {
         });
         write_within(&mut port, &vec![b'x'; LARGE], Duration::from_secs(20)).unwrap();
         assert_eq!(reader.join().unwrap(), LARGE);
+    }
+
+    /// An ELF for Xtensa with no code and one section, named so that espflash accepts it.
+    fn tiny_elf() -> Vec<u8> {
+        let names = b"\0.rodata_desc\0\0\0";
+        let mut elf = vec![0u8; 52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        for (at, v) in [(16, 2), (18, 94), (20, 1), (32, 52 + 16), (40, 52)] {
+            elf[at] = v;
+        }
+        // Section header size, count, and the index of the name table.
+        for (at, v) in [(46, 40), (48, 2), (50, 1)] {
+            elf[at] = v;
+        }
+        elf.extend(names);
+        elf.extend([0; 40]);
+        for v in [1u32, 3, 0, 0, 52, names.len() as u32, 0, 0, 1, 0] {
+            elf.extend(v.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn check_image_finds_bad_files() {
+        let dir = std::env::temp_dir().join(format!("stellwerk-hw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, data: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        };
+        // Header with one 16-byte segment, then padding, checksum and hash.
+        let mut boot = vec![0u8; 96];
+        (boot[0], boot[1], boot[28]) = (0xe9, 1, 16);
+        let table = b"nvs,data,nvs,0x9000,0x6000,\nfactory,app,factory,0x10000,0x700000,\n";
+        let good = || IdfImage {
+            elf: file("app.elf", &tiny_elf()),
+            bootloader: file("boot.bin", &boot),
+            partition_table: file("table.csv", table),
+            app_partition: "factory".into(),
+        };
+        let check = |image: IdfImage| {
+            std::panic::catch_unwind(|| check_image("esp32s3", &image).map_err(|e| e.to_string()))
+                .unwrap_or_else(|_| Err("panicked".into()))
+        };
+        assert_eq!(check(good()), Ok(()));
+
+        let missing = dir.join("missing.bin");
+        let bad = [
+            IdfImage {
+                elf: missing.clone(),
+                ..good()
+            },
+            IdfImage {
+                bootloader: missing.clone(),
+                ..good()
+            },
+            IdfImage {
+                partition_table: missing.clone(),
+                ..good()
+            },
+        ];
+        for image in bad {
+            let e = check(image).unwrap_err();
+            assert!(e.starts_with(&missing.display().to_string()), "{e}");
+        }
+        let bad = [
+            IdfImage {
+                elf: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                bootloader: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                bootloader: file("short", &boot[..40]),
+                ..good()
+            },
+            IdfImage {
+                partition_table: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                app_partition: "ota_7".into(),
+                ..good()
+            },
+        ];
+        for image in bad {
+            assert!(check(image).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

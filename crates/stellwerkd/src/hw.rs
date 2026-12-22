@@ -8,6 +8,8 @@ pub use stellwerk_hw::{AttachError, IdfImage, Result};
 
 /// An attached board. Owned by one board thread.
 pub trait Board: Send {
+    /// Check the files of `image` without touching the board. It may panic on broken files.
+    fn check_image(&self, image: &IdfImage) -> Result<()>;
     fn flash(&mut self, image: &IdfImage) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
@@ -45,6 +47,10 @@ impl Hw for Real {
 }
 
 impl Board for Esp32Board {
+    fn check_image(&self, image: &IdfImage) -> Result<()> {
+        Esp32Board::check_image(self, image)
+    }
+
     fn flash(&mut self, image: &IdfImage) -> Result<()> {
         Esp32Board::flash(self, image)
     }
