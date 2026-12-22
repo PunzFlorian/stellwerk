@@ -37,6 +37,10 @@ pub struct World {
     pub input: VecDeque<u8>,
     /// The next flash fails.
     pub fail_flash: bool,
+    /// The next flash panics.
+    pub panic_flash: bool,
+    /// The next serial read panics.
+    pub panic_read: bool,
 }
 
 /// The fake [`Hw`]; clones share one [`World`].
@@ -92,6 +96,9 @@ impl Board for FakeBoard {
         if std::mem::take(&mut w.fail_flash) {
             return Err("usb transfer failed".into());
         }
+        if std::mem::take(&mut w.panic_flash) {
+            panic!("fake flash panic");
+        }
         w.log.push(format!("flash {}", image.elf.display()));
         Ok(())
     }
@@ -103,6 +110,9 @@ impl Board for FakeBoard {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut w = self.0.world();
+        if std::mem::take(&mut w.panic_read) {
+            panic!("fake read panic");
+        }
         if w.input.is_empty() {
             drop(w);
             std::thread::sleep(Duration::from_millis(2));
