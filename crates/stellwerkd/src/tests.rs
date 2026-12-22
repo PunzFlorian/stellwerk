@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use crate::daemon::{self, Shared};
 use crate::fake::{Behaviour, Fake, TIMING};
 
-const B: &str = "80:B5:4E:E9:98:74";
+const B: &str = "02:00:00:00:00:01";
 
 struct Daemon {
     app: Router,
