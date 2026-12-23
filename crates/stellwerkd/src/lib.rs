@@ -11,8 +11,10 @@ mod ring;
 #[cfg(test)]
 mod tests;
 
+use std::fs::File;
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
@@ -74,13 +76,39 @@ fn watch_usb(events: mpsc::Sender<Event>) {
     });
 }
 
+/// Bind the API socket at `path`, replacing one left by a dead daemon. A lock on
+/// `<path>.lock` keeps two starting daemons from removing each other's socket. The lock
+/// file stays: a daemon could still be waiting on a deleted one.
+pub fn bind_socket(path: &Path) -> Result<UnixListener, Box<dyn std::error::Error + Send + Sync>> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    // Never empty or follow what is already there: the path may be in a shared directory.
+    let lock = File::options()
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    remove_stale_socket(path)?;
+    let listener = UnixListener::bind(path)?;
+    drop(lock);
+    Ok(listener)
+}
+
 /// Remove a socket file left by a dead daemon. Only a refused connect proves it is dead;
 /// if anything answers, or the path is something else, leave it and fail.
-pub fn remove_stale_socket(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn remove_stale_socket(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => Err(format!("another daemon answers on {}", path.display()).into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(std::fs::remove_file(path)?),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            // Linux also refuses a connect to a regular file.
+            if !std::fs::metadata(path)?.file_type().is_socket() {
+                return Err(format!("{} is not a socket", path.display()).into());
+            }
+            Ok(std::fs::remove_file(path)?)
+        }
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
 }
