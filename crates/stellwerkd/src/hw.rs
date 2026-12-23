@@ -14,9 +14,10 @@ pub trait Board: Send {
     fn reset(&mut self) -> Result<()>;
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    /// Send serial input, waiting a bounded time; `TimedOut` means the firmware did not
-    /// take all of it; what the OS already sent to its USB driver may still arrive.
-    fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Send serial input until the firmware stops taking it or `stop` returns true;
+    /// `TimedOut` means the firmware did not take all of it; what the OS already sent to
+    /// its USB driver may still arrive.
+    fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()>;
     /// Drop serial input the OS has buffered but the daemon has not read yet.
     fn clear_input(&mut self) -> io::Result<()>;
 }
@@ -63,8 +64,8 @@ impl Board for Esp32Board {
         self.cdc.read(buf)
     }
 
-    fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        Esp32Board::write(self, data)
+    fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
+        Esp32Board::write(self, data, stop)
     }
 
     fn clear_input(&mut self) -> io::Result<()> {

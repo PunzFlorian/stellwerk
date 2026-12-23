@@ -354,3 +354,29 @@ fn token_debug_redacted() {
     let shown = format!("{tok:?} {:?}", LeaseError::NotHeld);
     assert!(!shown.contains("ab") && !shown.contains("171"));
 }
+
+#[test]
+fn running_operation_keeps_the_lease() {
+    let (mut r, t0) = reg();
+    let t = claim(&mut r, "one", ReadPolicy::Private, 1, t0);
+    let after = t0 + MAX_TTL + secs(1);
+    r.begin(B, &t, t0).unwrap();
+    assert_eq!(r.release(B, &t, t0), Err(LeaseError::Running));
+    // Its time is up, but the operation still runs.
+    assert_eq!(r.check(B, Some(&t), after), Ok(Duration::ZERO));
+    assert_eq!(r.release(B, &t, after), Err(LeaseError::Running));
+    assert!(r.can_read(B, None, after).is_err());
+    let two = r.claim(
+        B,
+        "two".into(),
+        "p".into(),
+        ReadPolicy::Public,
+        TTL,
+        [2; 16],
+        after,
+    );
+    assert_eq!(busy_holder(two.unwrap_err()), "one");
+    r.end(B, &t);
+    assert_eq!(r.release(B, &t, after), Err(LeaseError::NotHeld));
+    claim(&mut r, "two", ReadPolicy::Public, 2, after);
+}

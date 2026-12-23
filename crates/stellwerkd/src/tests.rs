@@ -107,7 +107,8 @@ impl Daemon {
         panic!("{id} never became {state}: {}", self.board(id).await);
     }
 
-    /// The board was dropped and attached a second time, and the lease still works.
+    /// The board was dropped and attached a second time, and the lease still works and
+    /// can be released.
     async fn wait_reattached(&self, token: &str) {
         for _ in 0..300 {
             if self.fake.world().attaches == 2 {
@@ -118,6 +119,43 @@ impl Daemon {
         assert_eq!(self.fake.world().attaches, 2);
         self.wait_state(B, "attached").await;
         self.reset_works(token).await;
+        assert_eq!(self.release(token).await.0, StatusCode::NO_CONTENT);
+    }
+
+    async fn release(&self, token: &str) -> (StatusCode, Value) {
+        let uri = format!("/boards/{B}/lease");
+        self.json(Method::DELETE, &uri, Some(token), None).await
+    }
+
+    /// Someone else's claim; returns its error code, or "ok".
+    async fn claim_code(&self) -> String {
+        let body = json!({"holder": "agent-2", "purpose": "p", "ttl_secs": 60});
+        let uri = format!("/boards/{B}/lease");
+        let (_, v) = self.json(Method::POST, &uri, None, Some(body)).await;
+        v["code"].as_str().unwrap_or("ok").to_owned()
+    }
+
+    /// Start `op` (flash, reset or serial) and hold it on the board until `World::hold`
+    /// is cleared.
+    async fn hold(&self, op: &str, token: &str) -> tokio::task::JoinHandle<StatusCode> {
+        self.fake.world().hold = true;
+        let before = self.fake.world().started;
+        let image = json!({"elf": "/fw/app.elf", "bootloader": "/fw/bl.bin",
+                           "partition_table": "/fw/pt.bin", "app_partition": "ota_0"});
+        let req = Request::post(format!("/boards/{B}/{op}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(image.to_string()))
+            .unwrap();
+        let app = self.app.clone();
+        let running = tokio::spawn(async move { app.oneshot(req).await.unwrap().status() });
+        for _ in 0..300 {
+            if self.fake.world().started > before {
+                return running;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{op} never started");
     }
 
     async fn reset_works(&self, token: &str) {
@@ -771,6 +809,26 @@ async fn shutdown_ends_long_poll_and_refuses_new_commands() {
 }
 
 #[tokio::test]
+async fn blocked_image_check_does_not_hold_the_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().hold_image = true;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let released = d.release(&token).await.0;
+        let claimed = d.claim_code().await;
+        d.fake.world().hold_image = false;
+        (released, claimed)
+    };
+    let (flash, (released, claimed)) = tokio::join!(d.flash(Some(&token)), release);
+    assert_eq!((released, claimed.as_str()), (StatusCode::NO_CONTENT, "ok"));
+    // The lease is checked again after the files.
+    assert_eq!(flash.1["code"], "not_held");
+    assert!(d.fake.world().log.is_empty());
+}
+
+#[tokio::test]
 async fn claim_read_defaults_to_public() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
@@ -788,4 +846,97 @@ async fn claim_read_defaults_to_public() {
         (StatusCode::OK, &json!("public")),
         "{v}"
     );
+}
+
+#[tokio::test]
+async fn running_operation_refuses_release() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    for op in ["flash", "reset", "serial"] {
+        let running = d.hold(op, &token).await;
+        let (s, v) = d.release(&token).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::CONFLICT, Some("running")),
+            "{op}"
+        );
+        assert_eq!(d.claim_code().await, "busy", "{op}");
+        d.fake.world().hold = false;
+        assert_eq!(running.await.unwrap(), StatusCode::NO_CONTENT, "{op}");
+    }
+    assert_eq!(d.release(&token).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.claim_code().await, "ok");
+}
+
+#[tokio::test]
+async fn lease_stays_live_until_the_operation_ends() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("private", 1).await;
+    let running = d.hold("reset", &token).await;
+    d.feed(b"secret");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    assert_eq!(d.board(B).await["lease"]["expires_in_secs"], 0);
+    assert_eq!(d.claim_code().await, "busy");
+    let detach = format!("/boards/{B}/detach");
+    let (_, v) = d.json(Method::POST, &detach, None, None).await;
+    assert_eq!(v["code"], "busy");
+    let serial = format!("/boards/{B}/serial?wait_ms=200");
+    let (_, v) = d.json(Method::GET, &serial, None, None).await;
+    assert_eq!(v["code"], "busy");
+
+    d.fake.world().hold = false;
+    assert_eq!(running.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(d.board(B).await["lease"], Value::Null);
+    let (s, _, body) = d.call(Method::GET, &serial, None, None).await;
+    assert_eq!((s, body.len()), (StatusCode::OK, 0));
+    assert_eq!(d.claim_code().await, "ok");
+}
+
+#[tokio::test]
+async fn renew_during_an_operation_keeps_the_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 1).await;
+    let running = d.hold("reset", &token).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (uri, ttl) = (format!("/boards/{B}/lease"), json!({"ttl_secs": 60}));
+    let (s, _) = d.json(Method::PUT, &uri, Some(&token), Some(ttl)).await;
+    assert_eq!(s, StatusCode::OK);
+    d.fake.world().hold = false;
+    assert_eq!(running.await.unwrap(), StatusCode::NO_CONTENT);
+    d.reset_works(&token).await;
+}
+
+#[tokio::test]
+async fn write_stops_when_the_lease_time_is_used_up() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 1).await;
+    // The board never takes the data: `hold` stays set.
+    let write = d.hold("serial", &token).await;
+    let status = tokio::time::timeout(Duration::from_secs(5), write).await;
+    assert_eq!(status.unwrap().unwrap(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(d.claim_code().await, "ok");
+}
+
+#[tokio::test]
+async fn replug_during_an_operation_frees_the_lease_when_it_ends() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let running = d.hold("flash", &token).await;
+    d.fake.world().devices[0].1 = 2;
+    for _ in 0..300 {
+        if d.fake.world().attaches == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(d.release(&token).await.1["code"], "running");
+    d.fake.world().hold = false;
+    running.await.unwrap();
+    d.wait_reattached(&token).await;
 }

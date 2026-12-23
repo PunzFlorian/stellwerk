@@ -25,7 +25,8 @@ const ESPRESSIF_VID: u16 = 0x303a;
 const USB_SERIAL_JTAG_PID: u16 = 0x1001;
 
 /// How long a serial write may go without the firmware taking any of it. A slow write
-/// that keeps moving may take longer; the board thread does nothing else meanwhile.
+/// that keeps moving may take longer, until the caller stops it; the board thread does
+/// nothing else meanwhile.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// ESP-IDF image layout for a flash: second-stage bootloader, partition table and the
@@ -197,9 +198,10 @@ impl Esp32Board {
         Ok(self.cdc.clear(ClearBuffer::Input)?)
     }
 
-    /// Send `data` to the CDC port. `TimedOut`: the firmware stopped taking it.
-    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        write_within(&mut self.cdc, data, WRITE_TIMEOUT)
+    /// Send `data` to the CDC port. `TimedOut`: the firmware stopped taking it, or `stop`
+    /// returned true first.
+    pub fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
+        write_within(&mut self.cdc, data, WRITE_TIMEOUT, stop)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -291,10 +293,16 @@ fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
 }
 
 /// Write `data` to a non-blocking `port` and wait until the OS has passed it on. Gives up
-/// after about `limit` in which no byte left the tty's queue. On a timeout the tty's queue is dropped, but not what the USB
-/// driver already took: on macOS about 3 KB reached the firmware after its next reset.
+/// after about `limit` in which no byte left the tty's queue, or once `stop` returns true.
+/// Both are `TimedOut`: the tty's queue is dropped, but not what the USB driver already
+/// took: on macOS about 3 KB reached the firmware after its next reset.
 /// Not `flush()`: that is tcdrain, which has no timeout.
-fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Result<()> {
+fn write_within(
+    port: &mut TTYPort,
+    mut data: &[u8],
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
     use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     let mut deadline = Instant::now() + limit;
     let mut least_left = usize::MAX;
@@ -316,7 +324,8 @@ fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Res
         if left < least_left {
             least_left = left;
             deadline = Instant::now() + limit;
-        } else if Instant::now() >= deadline {
+        }
+        if Instant::now() >= deadline || stop() {
             port.clear(ClearBuffer::Output)?;
             return Err(TimedOut.into());
         }
@@ -367,7 +376,12 @@ mod tests {
     fn write_nobody_reads_times_out() {
         let (_far, mut port) = pty();
         let start = Instant::now();
-        let e = write_within(&mut port, &vec![b'x'; LARGE], Duration::from_millis(300));
+        let e = write_within(
+            &mut port,
+            &vec![b'x'; LARGE],
+            Duration::from_millis(300),
+            &|| false,
+        );
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(port.bytes_to_write().unwrap(), 0);
@@ -384,7 +398,13 @@ mod tests {
             }
             got
         });
-        write_within(&mut port, &vec![b'x'; LARGE], Duration::from_secs(20)).unwrap();
+        write_within(
+            &mut port,
+            &vec![b'x'; LARGE],
+            Duration::from_secs(20),
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(reader.join().unwrap(), LARGE);
     }
 
@@ -403,9 +423,34 @@ mod tests {
             got
         });
         let start = Instant::now();
-        write_within(&mut port, &[b'x'; LEN], limit).unwrap();
+        write_within(&mut port, &[b'x'; LEN], limit, &|| false).unwrap();
         assert!(start.elapsed() > limit);
         assert_eq!(reader.join().unwrap(), LEN);
+    }
+
+    #[test]
+    fn write_slow_reader_is_stopped() {
+        use std::io::Read;
+        let (mut far, mut port) = pty();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 1024];
+            // Ends when `port` closes.
+            while far.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let e = write_within(
+            &mut port,
+            &vec![b'x'; LARGE],
+            Duration::from_secs(20),
+            &|| start.elapsed() >= Duration::from_millis(300),
+        );
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(port.bytes_to_write().unwrap(), 0);
+        drop(port);
+        reader.join().unwrap();
     }
 
     /// An ELF for Xtensa with no code and one section, named so that espflash accepts it.

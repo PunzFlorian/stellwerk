@@ -481,3 +481,53 @@ async fn mcp_refuses_private_on_a_public_lease() {
     assert_eq!(r["lease"]["read"], "private");
     m.close().await;
 }
+
+#[tokio::test]
+async fn mcp_keeps_its_lease_when_release_is_refused() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let mut m = McpClient::start(d.c.clone(), mcp::IDLE).await;
+    let b = json!({"board": B});
+    m.call("claim_board", json!({"board": B, "purpose": "test"}))
+        .await
+        .unwrap();
+    d.fake.world().hold = true;
+    m.start_call("reset", b.clone()).await;
+    until(|| async { d.fake.world().started == 1 }).await;
+    m.start_call("release_board", b.clone()).await;
+    assert_eq!(m.answer().await.unwrap_err()["code"], "running");
+    d.fake.world().hold = false;
+    m.answer().await.unwrap();
+    // The server still has the token.
+    m.call("release_board", b).await.unwrap();
+    assert!(d.board(B).await.unwrap().lease.is_none());
+    m.close().await;
+}
+
+#[tokio::test]
+async fn disconnect_drops_a_queued_command_and_stops_a_write() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let t = d.claim("agent-1", ReadPolicy::Public, 600).await.unwrap();
+    d.fake.world().hold = true;
+    let write = |data: &'static [u8]| {
+        let (c, t) = (d.c.clone(), t.clone());
+        tokio::spawn(async move { c.write_serial(B, &t, data.to_vec()).await })
+    };
+    let running = write(b"running");
+    until(|| async { d.fake.world().started == 1 }).await;
+    let queued = write(b"queued");
+    // Nothing shows that the daemon has queued it, so give it a moment.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    queued.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    running.abort();
+    // `hold` is still set: only the disconnect can have ended the write.
+    until(|| async { d.c.release(B, &t).await.is_ok() }).await;
+    d.fake.world().hold = false;
+
+    let t = d.claim("agent-1", ReadPolicy::Public, 600).await.unwrap();
+    d.c.reset(B, &t).await.unwrap();
+    assert_eq!(d.fake.world().started, 2);
+    assert!(!d.fake.world().log.iter().any(|l| l.starts_with("write")));
+}

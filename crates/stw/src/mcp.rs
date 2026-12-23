@@ -203,15 +203,18 @@ impl Server {
 
     /// Release a board claimed with claim_board, so others can use it. Call it when
     /// done; the server keeps the lease alive until then, but releases it after 10
-    /// minutes without a tool call on that board.
+    /// minutes without a tool call on that board. Refused with code `running` during a
+    /// flash, reset or serial write; the lease stays, so call it again afterwards.
     #[tool]
     async fn release_board(&self, Parameters(a): Parameters<Board>) -> ToolResult {
         let _claiming = self.claiming.lock().await;
         let token = self.need(&a.board)?;
-        if let Some(h) = self.leases.lock().unwrap().held.remove(&a.board) {
-            h.renewer.abort();
+        let released = self.c.release(&a.board, &token).await;
+        // Refused during a flash, reset or write: the lease goes on, so keep renewing it.
+        if !matches!(&released, Err(client::Error::Api(b)) if b.code == "running") {
+            self.forget(&a.board, &token);
         }
-        self.c.release(&a.board, &token).await.map_err(api)?;
+        released.map_err(api)?;
         ok(json!({"released": a.board}))
     }
 
@@ -331,8 +334,8 @@ impl Server {
         })
     }
 
-    /// Drop the dead lease `token` on `board`, unless the renewer already did, and its
-    /// lease_lost report: the caller claims again.
+    /// Drop the ended lease `token` on `board`, unless the renewer already did, and its
+    /// lease_lost report: the caller ended it or claims again.
     fn forget(&self, board: &str, token: &str) {
         let mut l = self.leases.lock().unwrap();
         l.lost.remove(board);
