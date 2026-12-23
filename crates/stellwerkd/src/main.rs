@@ -2,13 +2,13 @@
 //!
 //! Usage: `stellwerkd [--attach auto|manual]`. The API listens on a Unix socket at
 //! `$STELLWERK_SOCKET`, else `$XDG_RUNTIME_DIR/stellwerk.sock` (Linux) or
-//! `$TMPDIR/stellwerk.sock` (macOS).
+//! `$TMPDIR/stellwerk.sock` (macOS). The socket file stays after exit; the next start
+//! replaces it.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stellwerkd::{Timing, hw};
-use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -35,31 +35,27 @@ fn start() -> Result<()> {
     // SAFETY: umask only sets the process file mode mask.
     unsafe { libc::umask(0o077) };
     let path = stellwerk_proto::socket_path(|k| std::env::var_os(k), cfg!(target_os = "macos"))?;
-    stellwerkd::remove_stale_socket(&path)?;
     tokio::runtime::Runtime::new()?.block_on(run(path, auto))
 }
 
 async fn run(path: PathBuf, auto: bool) -> Result<()> {
-    let listener = UnixListener::bind(&path)?;
+    let listener = stellwerkd::bind_socket(&path)?;
     eprintln!("stellwerkd: listening on {}", path.display());
 
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let sig_path = path.clone();
     tokio::spawn(async move {
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
         eprintln!("stellwerkd: shutting down; a second signal exits at once");
         let _ = stop_tx.send(());
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-        let _ = std::fs::remove_file(&sig_path);
         std::process::exit(130);
     });
 
     let stop = async {
         let _ = stop_rx.await;
     };
-    let served = stellwerkd::serve(listener, hw::Real, Timing::default(), auto, true, stop).await;
-    let _ = std::fs::remove_file(&path);
-    Ok(served?)
+    // Nothing removes the socket on exit: by then it may belong to a newer daemon.
+    Ok(stellwerkd::serve(listener, hw::Real, Timing::default(), auto, true, stop).await?)
 }
