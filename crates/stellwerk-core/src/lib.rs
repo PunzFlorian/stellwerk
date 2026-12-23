@@ -1,9 +1,9 @@
 //! Leases and the board registry. Pure logic: no IO, no tokio, no clock reads.
 //!
 //! Every call takes `now`, so the caller owns time and tests are deterministic. Expiry is
-//! evaluated lazily: a lease is live while `now < expires_at` and is treated as absent
-//! everywhere once that no longer holds. No sweeper is needed. Read `now` while holding
-//! the lock around the `Registry`, so calls see time in order.
+//! evaluated lazily: a lease is live while `now < expires_at` or while an operation runs
+//! under it, and is treated as absent everywhere once neither holds. No sweeper is needed.
+//! Read `now` while holding the lock around the `Registry`, so calls see time in order.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -72,6 +72,8 @@ pub enum LeaseError {
     Absent,
     /// The TTL is zero or longer than [`MAX_TTL`].
     InvalidTtl,
+    /// An operation is running under the lease, so it cannot be released.
+    Running,
 }
 
 impl fmt::Display for LeaseError {
@@ -89,6 +91,9 @@ impl fmt::Display for LeaseError {
             LeaseError::InvalidTtl => {
                 write!(f, "ttl must be between 1s and {}s", MAX_TTL.as_secs())
             }
+            LeaseError::Running => f.write_str(
+                "an operation (flash, reset or serial write) is still running on this board, release it when that ends",
+            ),
         }
     }
 }
@@ -101,9 +106,16 @@ struct Lease {
     purpose: String,
     read: ReadPolicy,
     expires_at: Instant,
+    /// Operations running now. A count: after a replug, the old board thread may still be
+    /// ending one while the new thread starts another.
+    running: u32,
 }
 
 impl Lease {
+    fn live(&self, now: Instant) -> bool {
+        self.running > 0 || now < self.expires_at
+    }
+
     fn info(&self, now: Instant) -> LeaseInfo {
         LeaseInfo {
             holder: self.holder.clone(),
@@ -122,7 +134,7 @@ struct Slot {
 
 impl Slot {
     fn live(&self, now: Instant) -> Option<&Lease> {
-        self.lease.as_ref().filter(|l| now < l.expires_at)
+        self.lease.as_ref().filter(|l| l.live(now))
     }
 }
 
@@ -196,6 +208,7 @@ impl Registry {
             purpose,
             read,
             expires_at,
+            running: 0,
         });
         Ok(token)
     }
@@ -215,14 +228,32 @@ impl Registry {
         Ok(())
     }
 
+    /// End the lease. Refused with `Running` while an operation runs under it.
     pub fn release(&mut self, id: &str, token: &Token, now: Instant) -> Result<(), LeaseError> {
-        self.held_mut(id, token, now)?;
+        if self.held_mut(id, token, now)?.running > 0 {
+            return Err(LeaseError::Running);
+        }
         self.slots.get_mut(id).expect("checked").lease = None;
         Ok(())
     }
 
+    /// Mark an operation as running under the lease: it stays live until [`Registry::end`],
+    /// even past its expiry time. Every `begin` needs exactly one `end`.
+    pub fn begin(&mut self, id: &str, token: &Token, now: Instant) -> Result<(), LeaseError> {
+        self.held_mut(id, token, now)?.running += 1;
+        Ok(())
+    }
+
+    /// The operation ended. If the expiry time has passed, so has the lease.
+    pub fn end(&mut self, id: &str, token: &Token) {
+        let lease = self.slots.get_mut(id).and_then(|s| s.lease.as_mut());
+        if let Some(l) = lease.filter(|l| &l.token == token) {
+            l.running = l.running.saturating_sub(1);
+        }
+    }
+
     /// Gate for every mutating operation (flash, reset, serial write). Returns the time
-    /// left on the caller's lease. A token that does not match is `NotHeld`, whoever
+    /// left on the caller's lease, zero if only a running operation keeps it live. A token that does not match is `NotHeld`, whoever
     /// holds the board now; `Busy` is only for a call without a token.
     pub fn check(
         &self,
@@ -235,7 +266,7 @@ impl Registry {
             return Err(LeaseError::Absent);
         }
         match slot.live(now) {
-            Some(l) if Some(&l.token) == token => Ok(l.expires_at - now),
+            Some(l) if Some(&l.token) == token => Ok(l.expires_at.saturating_duration_since(now)),
             Some(l) if token.is_none() => Err(LeaseError::Busy(l.info(now))),
             _ => Err(LeaseError::NotHeld),
         }
@@ -273,7 +304,7 @@ impl Registry {
         now: Instant,
     ) -> Result<&mut Lease, LeaseError> {
         let slot = self.slots.get_mut(id).ok_or(LeaseError::NotHeld)?;
-        match slot.lease.as_mut().filter(|l| now < l.expires_at) {
+        match slot.lease.as_mut().filter(|l| l.live(now)) {
             Some(l) if &l.token == token => Ok(l),
             _ => Err(LeaseError::NotHeld),
         }

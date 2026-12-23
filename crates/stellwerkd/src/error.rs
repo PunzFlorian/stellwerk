@@ -54,7 +54,7 @@ impl ApiError {
         Self::new(
             StatusCode::GATEWAY_TIMEOUT,
             "write_timeout",
-            "serial write timed out, part of it may still arrive: the firmware is not reading its console",
+            "serial write timed out, part of it may still arrive: the firmware is not reading its console, or too slowly for the time left on the lease",
         )
     }
 
@@ -74,6 +74,7 @@ impl From<LeaseError> for ApiError {
             LeaseError::NotHeld => (StatusCode::FORBIDDEN, "not_held"),
             LeaseError::Absent => (StatusCode::NOT_FOUND, "absent"),
             LeaseError::InvalidTtl => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_ttl"),
+            LeaseError::Running => (StatusCode::CONFLICT, "running"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         };
         let lease = match &e {

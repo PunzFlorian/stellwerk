@@ -45,6 +45,10 @@ pub struct World {
     pub panic_flash: bool,
     /// The next serial write times out.
     pub block_write: bool,
+    /// Commands on the board wait while this is set; a serial write can still be stopped.
+    pub hold: bool,
+    /// Commands that reached the board.
+    pub started: u32,
     /// The next serial read panics.
     pub panic_read: bool,
 }
@@ -58,6 +62,18 @@ impl Fake {
     /// binary from `FakeBoard::drop`.
     pub fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count a command and wait out `hold`. Returns false if `stop` ended the wait.
+    fn begin(&self, stop: &dyn Fn() -> bool) -> bool {
+        self.world().started += 1;
+        while self.world().hold {
+            if stop() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 }
 
@@ -106,6 +122,7 @@ impl Board for FakeBoard {
     }
 
     fn flash(&mut self, image: &IdfImage) -> Result<()> {
+        self.0.begin(&|| false);
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {
             return Err("usb transfer failed".into());
@@ -118,6 +135,7 @@ impl Board for FakeBoard {
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.0.begin(&|| false);
         self.0.world().log.push("reset".into());
         Ok(())
     }
@@ -139,7 +157,10 @@ impl Board for FakeBoard {
         Ok(n)
     }
 
-    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+    fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
+        if !self.0.begin(stop) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let text = String::from_utf8_lossy(data).into_owned();
         let mut w = self.0.world();
         if std::mem::take(&mut w.block_write) {

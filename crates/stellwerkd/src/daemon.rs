@@ -547,20 +547,36 @@ fn serve_board(
 
 /// Run one command. An `Err` is a hardware error: the caller drops the board.
 fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(), String> {
-    let left = {
-        let st = shared.lock();
-        st.reg.check(id, Some(&cmd.token), Instant::now())
-    };
-    let refused = match (&cmd.op, left) {
-        _ if *shared.shutdown.borrow() => Some(ApiError::shutting_down()),
-        (_, Err(e)) => Some(e.into()),
-        (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Some(ApiError::lease_expiring(left)),
-        _ => None,
-    };
-    if let Some(e) = refused {
-        let _ = cmd.reply.send(Err(e));
+    // The client disconnected while the command was queued.
+    if cmd.reply.is_closed() {
         return Ok(());
     }
+    // Check and mark under one lock, so no release or claim slips in between.
+    let started = {
+        let mut st = shared.lock();
+        let now = Instant::now();
+        match (&cmd.op, st.reg.check(id, Some(&cmd.token), now)) {
+            _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
+            (_, Err(e)) => Err(e.into()),
+            (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => {
+                Err(ApiError::lease_expiring(left))
+            }
+            (_, Ok(left)) => match st.reg.begin(id, &cmd.token, now) {
+                Ok(()) => Ok(now + left),
+                Err(e) => Err(e.into()),
+            },
+        }
+    };
+    let expires_at = match started {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = cmd.reply.send(Err(e));
+            return Ok(());
+        }
+    };
+    // Only a serial write can stop halfway. Without this, firmware that reads slowly
+    // could hold the board past the lease for as long as it likes.
+    let stop = || cmd.reply.is_closed() || Instant::now() >= expires_at;
     // Outer error: the hardware failed. Inner: refused, the board is fine.
     let result: Result<Result<(), ApiError>, String> = match &cmd.op {
         Op::Flash(image) => match caught(|| board.check_image(image)) {
@@ -569,7 +585,7 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
                 .map_err(|e| format!("flash state unknown: {e}")),
         },
         Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
-        Op::Write(data) => caught(|| match board.write(data) {
+        Op::Write(data) => caught(|| match board.write(data, &stop) {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 Ok(Err(ApiError::write_timeout()))
             }
@@ -577,6 +593,8 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
         })
         .map_err(|e| format!("serial write failed: {e}")),
     };
+    // Before the reply, so a client that releases right after it is not refused.
+    shared.lock().reg.end(id, &cmd.token);
     let (reply, end) = match result {
         Ok(reply) => (reply, Ok(())),
         Err(e) => (Err(ApiError::hardware(e.clone())), Err(e)),

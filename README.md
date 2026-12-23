@@ -60,6 +60,12 @@ While a lease is live, every other claim fails with
 serial output with `stw monitor <board>`, unless the lease was taken with `--private`.
 Leases do not survive a daemon restart.
 
+While a flash, a reset or a serial write runs, the lease cannot be released, and it stays
+live even if its time runs out. It then ends together with the operation, unless you
+renewed it. Ctrl-C on `stw flash` ends only the client: a flash that has started runs to
+its end. A serial write stops when its client disconnects, or when the lease time left at
+its start is used up.
+
 ## Commands
 
 | Command | What it does |
@@ -94,12 +100,16 @@ JTAG interface open. Close it; the daemon claims the board once it is free.
 `no live lease for this token`: the lease ran out or was released, or the token is
 wrong. Claim again; if someone else has the board by now, the claim says who.
 
-`serial write timed out, part of it may still arrive: the firmware is not reading its console`:
-the firmware took none of the input for 2 seconds. The board stays attached. A few
+`serial write timed out, part of it may still arrive: the firmware is not reading its console, or too slowly for the time left on the lease`:
+the firmware took none of the input for 2 seconds, or not all of it in the lease time
+left when the write started. The board stays attached. A few
 kilobytes may still reach the firmware once it reads again, even after a reset.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
+
+`an operation (flash, reset or serial write) is still running on this board, release it when that ends`:
+the lease stays as it was. Run `stw release` again once the operation has ended.
 
 ## License
 

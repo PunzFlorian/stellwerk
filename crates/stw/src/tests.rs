@@ -423,28 +423,32 @@ impl McpClient {
         tool_result(r)
     }
 
+    /// Calls a tool without waiting for its answer.
+    pub(crate) async fn start_call(&mut self, tool: &str, args: Value) {
+        self.id += 1;
+        let params = json!({"name": tool, "arguments": args});
+        self.send(
+            json!({"jsonrpc": "2.0", "id": self.id, "method": "tools/call", "params": params}),
+        )
+        .await;
+    }
+
+    /// The next answer to a [`McpClient::start_call`], whichever comes first.
+    pub(crate) async fn answer(&mut self) -> Result<Value, Value> {
+        let line = self.rx.next_line().await.unwrap().unwrap();
+        let mut r: Value = serde_json::from_str(&line).unwrap();
+        tool_result(r["result"].take())
+    }
+
     /// Calls a tool twice without waiting in between; the answers come in any order.
     pub(crate) async fn call_twice(
         &mut self,
         tool: &str,
         args: Value,
     ) -> [Result<Value, Value>; 2] {
-        let params = json!({"name": tool, "arguments": args});
-        for _ in 0..2 {
-            self.id += 1;
-            let id = self.id;
-            self.send(
-                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
-            )
-            .await;
-        }
-        let mut answers = [Ok(Value::Null), Ok(Value::Null)];
-        for a in &mut answers {
-            let line = self.rx.next_line().await.unwrap().unwrap();
-            let mut r: Value = serde_json::from_str(&line).unwrap();
-            *a = tool_result(r["result"].take());
-        }
-        answers
+        self.start_call(tool, args.clone()).await;
+        self.start_call(tool, args).await;
+        [self.answer().await, self.answer().await]
     }
 
     /// Closes stdin and waits until the server has stopped.

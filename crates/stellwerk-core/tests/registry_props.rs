@@ -32,6 +32,14 @@ enum Op {
         board: usize,
         token: Pick,
     },
+    Begin {
+        board: usize,
+        token: Pick,
+    },
+    End {
+        board: usize,
+        token: Pick,
+    },
     Check {
         board: usize,
         token: Option<Pick>,
@@ -73,6 +81,8 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (board.clone(), pick(), ttl())
             .prop_map(|(board, token, ttl)| Op::Renew { board, token, ttl }),
         2 => (board.clone(), pick()).prop_map(|(board, token)| Op::Release { board, token }),
+        2 => (board.clone(), pick()).prop_map(|(board, token)| Op::Begin { board, token }),
+        2 => (board.clone(), pick()).prop_map(|(board, token)| Op::End { board, token }),
         2 => (board.clone(), proptest::option::of(pick()))
             .prop_map(|(board, token)| Op::Check { board, token }),
         2 => (board, proptest::option::of(pick()))
@@ -86,6 +96,13 @@ struct Lease {
     token: usize,
     private: bool,
     expires_at: u64,
+    running: u32,
+}
+
+impl Lease {
+    fn live(&self, now: u64) -> bool {
+        self.running > 0 || now < self.expires_at
+    }
 }
 
 /// Reference model of one board. `known` is false until the board was first present.
@@ -98,7 +115,7 @@ struct Slot {
 
 impl Slot {
     fn live(&self, now: u64) -> Option<Lease> {
-        self.lease.filter(|l| now < l.expires_at)
+        self.lease.filter(|l| l.live(now))
     }
 }
 
@@ -111,6 +128,7 @@ enum Out {
     NotHeld,
     Absent,
     InvalidTtl,
+    Running,
 }
 
 fn out<T>(r: Result<T, LeaseError>) -> Out {
@@ -123,6 +141,7 @@ fn out<T>(r: Result<T, LeaseError>) -> Out {
         Err(LeaseError::NotHeld) => Out::NotHeld,
         Err(LeaseError::Absent) => Out::Absent,
         Err(LeaseError::InvalidTtl) => Out::InvalidTtl,
+        Err(LeaseError::Running) => Out::Running,
         Err(e) => panic!("unexpected error {e:?}"),
     }
 }
@@ -170,7 +189,7 @@ impl World {
     }
 
     fn busy(&self, l: Lease) -> Out {
-        Out::Busy(l.token, ms(l.expires_at - self.now))
+        Out::Busy(l.token, ms(l.expires_at.saturating_sub(self.now)))
     }
 
     /// Error order of claim, check and can_read: unknown or absent board first.
@@ -236,6 +255,7 @@ impl World {
                         token: id,
                         private,
                         expires_at: self.now + ttl,
+                        running: 0,
                     });
                 }
                 assert_eq!(out(r), want, "claim");
@@ -264,6 +284,7 @@ impl World {
                 let (i, t) = self.token(token);
                 let r = self.reg.release(BOARDS[board], &t, self.at());
                 let want = match self.mine(board, i) {
+                    Some(l) if l.running > 0 => Out::Running,
                     Some(l) => {
                         self.model[board].lease = None;
                         self.dead.insert(l.token);
@@ -272,6 +293,27 @@ impl World {
                     None => Out::NotHeld,
                 };
                 assert_eq!(out(r), want, "release");
+            }
+            Op::Begin { board, token } => {
+                let (i, t) = self.token(token);
+                let r = self.reg.begin(BOARDS[board], &t, self.at());
+                let want = match self.mine(board, i) {
+                    Some(l) => {
+                        let running = l.running + 1;
+                        self.model[board].lease = Some(Lease { running, ..l });
+                        Out::Ok
+                    }
+                    None => Out::NotHeld,
+                };
+                assert_eq!(out(r), want, "begin");
+            }
+            Op::End { board, token } => {
+                let (i, t) = self.token(token);
+                self.reg.end(BOARDS[board], &t);
+                if let Some(l) = self.mine(board, i) {
+                    let running = l.running.saturating_sub(1);
+                    self.model[board].lease = Some(Lease { running, ..l });
+                }
             }
             Op::Check { board, token } => {
                 let (i, t) = token.map(|p| self.token(p)).unzip();
@@ -327,7 +369,9 @@ impl World {
     fn lease_left(&self, board: usize) -> Duration {
         self.model[board]
             .live(self.now)
-            .map_or(Duration::ZERO, |l| ms(l.expires_at - self.now))
+            .map_or(Duration::ZERO, |l| {
+                ms(l.expires_at.saturating_sub(self.now))
+            })
     }
 
     fn invariants(&mut self) {
@@ -335,7 +379,7 @@ impl World {
         for (b, id) in BOARDS.iter().enumerate() {
             let slot = self.model[b];
             // Leases that ran out are dead, whether or not anyone noticed.
-            if let Some(l) = slot.lease.filter(|l| self.now >= l.expires_at) {
+            if let Some(l) = slot.lease.filter(|l| !l.live(self.now)) {
                 self.dead.insert(l.token);
             }
             let status = self.reg.status(id, now);
@@ -344,7 +388,7 @@ impl World {
             match (slot.live(self.now), &lease) {
                 (Some(l), Some(info)) => {
                     assert_eq!(info.holder, format!("h{}", l.token));
-                    assert_eq!(info.expires_in, ms(l.expires_at - self.now));
+                    assert_eq!(info.expires_in, ms(l.expires_at.saturating_sub(self.now)));
                     assert!(
                         info.expires_in <= MAX_TTL,
                         "{:?} over MAX_TTL",
