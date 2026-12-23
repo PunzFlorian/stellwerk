@@ -809,6 +809,26 @@ async fn shutdown_ends_long_poll_and_refuses_new_commands() {
 }
 
 #[tokio::test]
+async fn blocked_image_check_does_not_hold_the_lease() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().hold_image = true;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let released = d.release(&token).await.0;
+        let claimed = d.claim_code().await;
+        d.fake.world().hold_image = false;
+        (released, claimed)
+    };
+    let (flash, (released, claimed)) = tokio::join!(d.flash(Some(&token)), release);
+    assert_eq!((released, claimed.as_str()), (StatusCode::NO_CONTENT, "ok"));
+    // The lease is checked again after the files.
+    assert_eq!(flash.1["code"], "not_held");
+    assert!(d.fake.world().log.is_empty());
+}
+
+#[tokio::test]
 async fn claim_read_defaults_to_public() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;

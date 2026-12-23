@@ -551,23 +551,28 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     if cmd.reply.is_closed() {
         return Ok(());
     }
-    // Check and mark under one lock, so no release or claim slips in between.
-    let started = {
+    let check = |st: &State, now| match (&cmd.op, st.reg.check(id, Some(&cmd.token), now)) {
+        _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
+        (_, Err(e)) => Err(e.into()),
+        (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Err(ApiError::lease_expiring(left)),
+        (_, Ok(left)) => Ok(left),
+    };
+    let start = || {
+        // Before the mark: opening a file can block for good (a FIFO, a stalled network
+        // mount), and that must not keep the lease live.
+        if let Op::Flash(image) = &cmd.op {
+            check(&shared.lock(), Instant::now())?;
+            caught(|| board.check_image(image))
+                .map_err(|e| ApiError::bad_request(format!("bad image: {e}")))?;
+        }
+        // Check and mark under one lock, so no release or claim slips in between.
         let mut st = shared.lock();
         let now = Instant::now();
-        match (&cmd.op, st.reg.check(id, Some(&cmd.token), now)) {
-            _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
-            (_, Err(e)) => Err(e.into()),
-            (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => {
-                Err(ApiError::lease_expiring(left))
-            }
-            (_, Ok(left)) => match st.reg.begin(id, &cmd.token, now) {
-                Ok(()) => Ok(now + left),
-                Err(e) => Err(e.into()),
-            },
-        }
+        let left = check(&st, now)?;
+        st.reg.begin(id, &cmd.token, now)?;
+        Ok::<_, ApiError>(now + left)
     };
-    let expires_at = match started {
+    let expires_at = match start() {
         Ok(t) => t,
         Err(e) => {
             let _ = cmd.reply.send(Err(e));
@@ -579,11 +584,9 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     let stop = || cmd.reply.is_closed() || Instant::now() >= expires_at;
     // Outer error: the hardware failed. Inner: refused, the board is fine.
     let result: Result<Result<(), ApiError>, String> = match &cmd.op {
-        Op::Flash(image) => match caught(|| board.check_image(image)) {
-            Err(e) => Ok(Err(ApiError::bad_request(format!("bad image: {e}")))),
-            Ok(()) => caught(|| board.flash(image).map(Ok))
-                .map_err(|e| format!("flash state unknown: {e}")),
-        },
+        Op::Flash(image) => {
+            caught(|| board.flash(image).map(Ok)).map_err(|e| format!("flash state unknown: {e}"))
+        }
         Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
         Op::Write(data) => caught(|| match board.write(data, &stop) {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {

@@ -10,7 +10,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 /// Longest TTL a claim or renew may ask for. Active clients renew well within it; a
-/// dead one frees the board within this time at most.
+/// dead one frees the board within this time at most, or when its last operation ends.
 pub const MAX_TTL: Duration = Duration::from_secs(600);
 
 /// A lease's secret. 128 random bits supplied by the caller (the daemon reads them from

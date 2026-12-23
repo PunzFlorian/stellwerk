@@ -39,6 +39,8 @@ pub struct World {
     pub input: VecDeque<u8>,
     /// The next flash is refused for a bad file.
     pub bad_image: bool,
+    /// Checking an image waits while this is set.
+    pub hold_image: bool,
     /// The next flash fails.
     pub fail_flash: bool,
     /// The next flash panics.
@@ -115,6 +117,9 @@ impl Drop for FakeBoard {
 
 impl Board for FakeBoard {
     fn check_image(&self, image: &IdfImage) -> Result<()> {
+        while self.0.world().hold_image {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if std::mem::take(&mut self.0.world().bad_image) {
             return Err(format!("{}: not found", image.bootloader.display()).into());
         }
