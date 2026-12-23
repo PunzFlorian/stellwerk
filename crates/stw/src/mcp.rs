@@ -55,6 +55,9 @@ pub struct Server {
     holder: String,
     idle: Duration,
     leases: Arc<Mutex<Leases>>,
+    /// Held across claim_board and release_board, so tool calls sent at the same time
+    /// do not find this server's own lease busy.
+    claiming: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -119,6 +122,7 @@ impl Server {
             holder: format!("{holder} (mcp {})", std::process::id()),
             idle,
             leases: Arc::default(),
+            claiming: Arc::default(),
         }
     }
 
@@ -142,13 +146,37 @@ impl Server {
     /// Claim exclusive use of a board. The server keeps the lease alive by itself
     /// while you keep using the board; call release_board when done. The lease is
     /// released after 10 minutes without a tool call on that board. If the board is
-    /// busy, the error names who holds it and for what.
+    /// busy, the error names who holds it and for what. Claiming a board again keeps
+    /// its lease, with the purpose and privacy of the first claim; to make a public
+    /// lease private, call release_board first.
     #[tool]
     async fn claim_board(&self, Parameters(a): Parameters<Claim>) -> ToolResult {
-        self.leases.lock().unwrap().lost.remove(&a.board);
-        if let Some(t) = self.token(&a.board)? {
-            let lease = self.c.renew(&a.board, &t, lease::TTL_SECS).await;
-            return ok(json!({"board": a.board, "lease": lease.map_err(api)?}));
+        let _claiming = self.claiming.lock().await;
+        // One lock for both, so the renewer cannot report the lease lost in between.
+        let held = {
+            let mut l = self.leases.lock().unwrap();
+            l.lost.remove(&a.board);
+            l.held.get_mut(&a.board).map(|h| {
+                h.used = Instant::now();
+                h.token.clone()
+            })
+        };
+        if let Some(t) = held {
+            match self.c.renew(&a.board, &t, lease::TTL_SECS).await {
+                Ok(l) if a.private && l.read == ReadPolicy::Public => {
+                    return Err(err(
+                        "already_claimed",
+                        format!(
+                            "{} is claimed here with public output; release_board first to claim it private",
+                            a.board
+                        ),
+                    ));
+                }
+                Ok(l) => return ok(json!({"board": a.board, "lease": l})),
+                // The lease is gone, for example after a daemon restart: claim afresh.
+                Err(client::Error::Api(b)) if b.code == "not_held" => self.forget(&a.board, &t),
+                Err(e) => return Err(api(e)),
+            }
         }
         let req = ClaimRequest {
             holder: self.holder.clone(),
@@ -178,6 +206,7 @@ impl Server {
     /// minutes without a tool call on that board.
     #[tool]
     async fn release_board(&self, Parameters(a): Parameters<Board>) -> ToolResult {
+        let _claiming = self.claiming.lock().await;
         let token = self.need(&a.board)?;
         if let Some(h) = self.leases.lock().unwrap().held.remove(&a.board) {
             h.renewer.abort();
@@ -300,6 +329,18 @@ impl Server {
                 format!("no lease on {board} here; claim_board first"),
             )
         })
+    }
+
+    /// Drop the dead lease `token` on `board`, unless the renewer already did, and its
+    /// lease_lost report: the caller claims again.
+    fn forget(&self, board: &str, token: &str) {
+        let mut l = self.leases.lock().unwrap();
+        l.lost.remove(board);
+        if l.held.get(board).is_some_and(|h| h.token == token)
+            && let Some(h) = l.held.remove(board)
+        {
+            h.renewer.abort();
+        }
     }
 
     /// Where serial output ends now: the `since` for output after the next command.

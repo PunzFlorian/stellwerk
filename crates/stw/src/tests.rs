@@ -420,18 +420,46 @@ impl McpClient {
         let r = self
             .request("tools/call", json!({"name": tool, "arguments": args}))
             .await;
-        let body = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
-        if r["isError"] == true {
-            Err(body)
-        } else {
-            Ok(body)
+        tool_result(r)
+    }
+
+    /// Calls a tool twice without waiting in between; the answers come in any order.
+    pub(crate) async fn call_twice(
+        &mut self,
+        tool: &str,
+        args: Value,
+    ) -> [Result<Value, Value>; 2] {
+        let params = json!({"name": tool, "arguments": args});
+        for _ in 0..2 {
+            self.id += 1;
+            let id = self.id;
+            self.send(
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
+            )
+            .await;
         }
+        let mut answers = [Ok(Value::Null), Ok(Value::Null)];
+        for a in &mut answers {
+            let line = self.rx.next_line().await.unwrap().unwrap();
+            let mut r: Value = serde_json::from_str(&line).unwrap();
+            *a = tool_result(r["result"].take());
+        }
+        answers
     }
 
     /// Closes stdin and waits until the server has stopped.
     pub(crate) async fn close(self) {
         drop(self.tx);
         self.server.await.unwrap();
+    }
+}
+
+fn tool_result(r: Value) -> Result<Value, Value> {
+    let body = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    if r["isError"] == true {
+        Err(body)
+    } else {
+        Ok(body)
     }
 }
 
