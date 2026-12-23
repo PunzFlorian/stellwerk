@@ -1,16 +1,21 @@
 //! `stw monitor`: tail a board's serial output, send stdin lines to it.
 
 use std::io::Write;
+use std::time::Duration;
 
 use stellwerk_proto::{ClaimRequest, ReadPolicy};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::client::{Client, Error};
+use crate::client::{self, Client, Error};
 use crate::lease;
 
 /// How long one serial read waits for output; below the daemon's 25 s cap.
 const WAIT_MS: u64 = 20_000;
+/// Pause before a refused release is tried again.
+const RETRY: Duration = Duration::from_millis(100);
+/// Longest the exit waits for the lease to be released.
+const RELEASE: Duration = Duration::from_secs(5);
 
 /// The lease monitor works under.
 pub enum Lease {
@@ -22,26 +27,72 @@ pub enum Lease {
 
 /// Runs under `lease`. A board busy under a public lease is tailed read-only.
 /// Shows output from now on, not what was buffered.
-/// Ends on Ctrl-C or SIGTERM; stdin EOF only stops sending, so `stw monitor B > log &`
-/// keeps logging.
+/// Ends on Ctrl-C or SIGTERM, also while the daemon has not answered a request; stdin
+/// EOF only stops sending, so `stw monitor B > log &` keeps logging.
 pub async fn run(c: &Client, id: &str, lease: Lease) -> crate::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let stop = async {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    };
+    tokio::pin!(stop);
     let (token, owned) = match lease {
         Lease::Token(t) => (Some(t), false),
-        Lease::Claim(claim) => match c.claim(id, &claim).await {
-            Ok(r) => (Some(r.token), true),
-            Err(Error::Api(b))
-                if b.code == "busy"
-                    && b.lease
-                        .as_ref()
-                        .is_some_and(|l| l.read == ReadPolicy::Public) =>
-            {
-                eprintln!("stw: {}; tailing read-only", b.message);
-                (None, false)
+        Lease::Claim(claim) => {
+            let claimed = tokio::select! {
+                r = c.claim(id, &claim) => r,
+                // If the daemon still grants it, the lease ends after its short TTL.
+                () = &mut stop => return Ok(()),
+            };
+            match claimed {
+                Ok(r) => (Some(r.token), true),
+                Err(Error::Api(b))
+                    if b.code == "busy"
+                        && b.lease
+                            .as_ref()
+                            .is_some_and(|l| l.read == ReadPolicy::Public) =>
+                {
+                    eprintln!("stw: {}; tailing read-only", b.message);
+                    (None, false)
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
-        },
+        }
     };
+
+    let renew = async {
+        match &token {
+            Some(t) => lease::keep(c, id, t).await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut lost = false;
+    let result = tokio::select! {
+        e = renew => {
+            lost = true;
+            Err(e)
+        }
+        () = &mut stop => Ok(()),
+        r = relay(c, id, token.as_deref()) => r,
+    };
+    if owned
+        && !lost
+        && let Some(t) = &token
+    {
+        release(c, id, t).await;
+    }
+    Ok(result?)
+}
+
+/// Shows output and sends stdin lines, side by side: neither waits for the other.
+/// Ends on an error or when stdout closes.
+async fn relay(c: &Client, id: &str, token: Option<&str>) -> client::Result<()> {
+    // u64::MAX is clamped to the end of the buffer: this read only learns where output
+    // ends now. Before any input is sent, so its answers are shown.
+    let mut since = c.read_serial(id, token, u64::MAX, 0).await?.next;
 
     // A plain thread: a tokio stdin read would hold up runtime shutdown until Enter.
     let (tx, mut lines) = mpsc::unbounded_channel();
@@ -53,60 +104,52 @@ pub async fn run(c: &Client, id: &str, lease: Lease) -> crate::Result<()> {
             }
         }
     });
-
-    let renew = async {
-        match &token {
-            Some(t) => lease::keep(c, id, t).await,
-            None => std::future::pending().await,
-        }
-    };
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(renew, ctrl_c);
-    // u64::MAX is clamped to the end of the buffer: the first read, without waiting,
-    // only learns where output ends now.
-    let mut since = u64::MAX;
-    let mut stdin_open = true;
-    let mut lost = false;
-    let result = loop {
-        tokio::select! {
-            e = &mut renew => {
-                lost = true;
-                break Err(e);
+    let input = async {
+        while let Some(l) = lines.recv().await {
+            match token {
+                Some(t) => c.write_serial(id, t, format!("{l}\n").into_bytes()).await?,
+                None => eprintln!("stw: read-only, no lease: input not sent"),
             }
-            _ = &mut ctrl_c => break Ok(()),
-            _ = term.recv() => break Ok(()),
-            line = lines.recv(), if stdin_open => match (line, &token) {
-                (None, _) => stdin_open = false,
-                (Some(l), Some(t)) => {
-                    if let Err(e) = c.write_serial(id, t, format!("{l}\n").into_bytes()).await {
-                        break Err(e);
-                    }
-                }
-                (Some(_), None) => eprintln!("stw: read-only, no lease: input not sent"),
-            },
-            r = c.read_serial(
-                id,
-                token.as_deref(),
-                since,
-                if since == u64::MAX { 0 } else { WAIT_MS },
-            ) => match r {
-                Ok(s) => {
-                    let mut out = std::io::stdout().lock();
-                    if out.write_all(&s.data).and_then(|()| out.flush()).is_err() {
-                        break Ok(()); // stdout closed, as by `stw monitor | head`
-                    }
-                    since = s.next;
-                }
-                Err(e) => break Err(e),
-            },
+        }
+        std::future::pending().await
+    };
+    let output = async {
+        loop {
+            let s = c.read_serial(id, token, since, WAIT_MS).await?;
+            let mut out = std::io::stdout().lock();
+            if out.write_all(&s.data).and_then(|()| out.flush()).is_err() {
+                return Ok(()); // stdout closed, as by `stw monitor | head`
+            }
+            since = s.next;
         }
     };
-    if owned
-        && !lost
-        && let Some(t) = &token
-        && let Err(e) = c.release(id, t).await
-    {
-        eprintln!("stw: release: {e}");
+    tokio::select! {
+        r = input => r,
+        r = output => r,
     }
-    Ok(result?)
+}
+
+/// Releases the lease, for at most [`RELEASE`]. The daemon may refuse while an operation
+/// runs, such as a write this exit cut off, so a refused release is tried again.
+async fn release(c: &Client, id: &str, token: &str) {
+    let mut why = "no answer".to_string();
+    let released = tokio::time::timeout(RELEASE, async {
+        loop {
+            match c.release(id, token).await {
+                Err(Error::Api(b)) if b.code != "not_held" => why = b.message,
+                r => return r,
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    })
+    .await;
+    match released {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => why = e.to_string(),
+        Err(_) => {}
+    }
+    eprintln!(
+        "stw: release: {why}; the lease ends within {} s",
+        lease::TTL_SECS
+    );
 }
