@@ -1,8 +1,27 @@
-# Stellwerk
+<h1 align="center">
+  <img src="assets/icon.svg" width="56" align="absmiddle" alt="">
+  Stellwerk
+</h1>
+
+<p align="center">
+  Share ESP32-S3 boards between agents, scripts and people, without getting in each other's way.
+</p>
 
 Stellwerk gives agents and tools exclusive, time-limited access to connected ESP32-S3
-boards. Two agents flashing the same board no longer overwrite each other silently:
-the second gets `busy, held by <holder>`.
+boards. A daemon holds the boards, and everyone works with them through it:
+
+- **Flash** an ESP-IDF build: bootloader, partition table and app
+- **Reset** a board, read its serial output live and send input to it
+- **Watch** the serial output of a board that someone else is using, unless their lease is private
+- **Work in parallel** on several boards, each with its own lease
+- **Connect agents** over MCP with `stw mcp`
+
+While someone holds a board, every other claim gets `busy, held by <holder>`. Two agents
+flashing the same board no longer overwrite each other silently.
+
+<p align="center">
+  <img src="assets/stellwerk.gif" width="800" alt="Client 1 claims board 1 through stellwerkd and flashes it. Client 2 also tries to claim it and gets: busy, held by client 1. After client 1 releases the board, client 2 claims it. A second board joins, and both clients flash in parallel.">
+</p>
 
 **Early (0.1). ESP32-S3 with built-in USB-Serial-JTAG. Tested on macOS. Linux builds
 and passes CI, but is untested with a board and ships no udev rule. No Windows. Local
