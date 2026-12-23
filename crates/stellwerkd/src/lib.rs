@@ -14,7 +14,7 @@ mod tests;
 use std::fs::File;
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
@@ -82,7 +82,12 @@ fn watch_usb(events: mpsc::Sender<Event>) {
 pub fn bind_socket(path: &Path) -> Result<UnixListener, Box<dyn std::error::Error + Send + Sync>> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
-    let lock = File::create(&lock_path)
+    // Never empty or follow what is already there: the path may be in a shared directory.
+    let lock = File::options()
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
         .and_then(|f| f.lock().map(|()| f))
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     remove_stale_socket(path)?;

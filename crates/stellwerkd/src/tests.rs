@@ -720,12 +720,20 @@ async fn stale_socket_replaced_live_one_kept() {
 }
 
 #[tokio::test]
-async fn regular_file_at_the_socket_path_is_kept() {
+async fn existing_files_are_kept() {
     let dir = socket_dir("file");
     let path = dir.join("notes.txt");
     std::fs::write(&path, "keep").unwrap();
     assert!(crate::bind_socket(&path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+
+    // The lock file is opened without emptying it, and never through a symlink.
+    std::fs::write(dir.join("s.sock.lock"), "keep").unwrap();
+    crate::bind_socket(&dir.join("s.sock")).unwrap();
+    let lock = std::fs::read_to_string(dir.join("s.sock.lock")).unwrap();
+    assert_eq!(lock, "keep");
+    std::os::unix::fs::symlink(&path, dir.join("link.lock")).unwrap();
+    assert!(crate::bind_socket(&dir.join("link")).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
