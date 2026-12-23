@@ -24,8 +24,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 const ESPRESSIF_VID: u16 = 0x303a;
 const USB_SERIAL_JTAG_PID: u16 = 0x1001;
 
-/// How long the firmware may take to accept one serial write. The board thread does
-/// nothing else meanwhile.
+/// How long a serial write may go without the firmware taking any of it. A slow write
+/// that keeps moving may take longer; the board thread does nothing else meanwhile.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// ESP-IDF image layout for a flash: second-stage bootloader, partition table and the
@@ -197,7 +197,7 @@ impl Esp32Board {
         Ok(self.cdc.clear(ClearBuffer::Input)?)
     }
 
-    /// Send `data` to the CDC port. `TimedOut`: the firmware did not take all of it.
+    /// Send `data` to the CDC port. `TimedOut`: the firmware stopped taking it.
     pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
         write_within(&mut self.cdc, data, WRITE_TIMEOUT)
     }
@@ -290,13 +290,14 @@ fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
     }
 }
 
-/// Write `data` to a non-blocking `port` and wait until the OS has passed it on, for at
-/// most about `limit`. On a timeout the tty's queue is dropped, but not what the USB
+/// Write `data` to a non-blocking `port` and wait until the OS has passed it on. Gives up
+/// after about `limit` in which no byte left the tty's queue. On a timeout the tty's queue is dropped, but not what the USB
 /// driver already took: on macOS about 3 KB reached the firmware after its next reset.
 /// Not `flush()`: that is tcdrain, which has no timeout.
 fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Result<()> {
     use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
-    let deadline = Instant::now() + limit;
+    let mut deadline = Instant::now() + limit;
+    let mut least_left = usize::MAX;
     loop {
         if !data.is_empty() {
             match port.write(data) {
@@ -304,12 +305,18 @@ fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Res
                 Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
                 Err(e) => return Err(e),
             }
-        } else if port.bytes_to_write()? == 0 {
-            return Ok(());
         } else {
             std::thread::sleep(Duration::from_millis(1));
         }
-        if Instant::now() >= deadline {
+        // Counts the queue too: a full tty may take no new bytes until it is half empty.
+        let left = data.len() + port.bytes_to_write()? as usize;
+        if left == 0 {
+            return Ok(());
+        }
+        if left < least_left {
+            least_left = left;
+            deadline = Instant::now() + limit;
+        } else if Instant::now() >= deadline {
             port.clear(ClearBuffer::Output)?;
             return Err(TimedOut.into());
         }
@@ -379,6 +386,26 @@ mod tests {
         });
         write_within(&mut port, &vec![b'x'; LARGE], Duration::from_secs(20)).unwrap();
         assert_eq!(reader.join().unwrap(), LARGE);
+    }
+
+    #[test]
+    fn write_slow_reader_outlasts_the_limit() {
+        use std::io::Read;
+        const LEN: usize = 32 << 10;
+        let limit = Duration::from_millis(500);
+        let (mut far, mut port) = pty();
+        let reader = std::thread::spawn(move || {
+            let (mut got, mut buf) = (0, [0; 1024]);
+            while got < LEN {
+                std::thread::sleep(Duration::from_millis(50));
+                got += far.read(&mut buf).unwrap();
+            }
+            got
+        });
+        let start = Instant::now();
+        write_within(&mut port, &[b'x'; LEN], limit).unwrap();
+        assert!(start.elapsed() > limit);
+        assert_eq!(reader.join().unwrap(), LEN);
     }
 
     /// An ELF for Xtensa with no code and one section, named so that espflash accepts it.
