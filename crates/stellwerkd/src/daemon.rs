@@ -5,7 +5,9 @@
 //! and reads serial output in between. The registry, the board list and the serial rings
 //! sit behind one std Mutex; `Instant::now()` is read only while holding it.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -100,7 +102,7 @@ pub enum Event {
     Rescan,
     Attach(String, Reply),
     Detach(String, Reply),
-    /// A board thread ended on a hardware error. Carries the attach generation.
+    /// A board thread ended on a hardware error or a panic. Carries the attach generation.
     Died(String, u64),
     Shutdown,
 }
@@ -298,7 +300,10 @@ impl<H: Hw> Discovery<H> {
             Kind::Waiting { backoff, .. } => backoff,
         };
         let now = Instant::now();
-        match self.hw.attach(dev.key) {
+        // A panic here would end discovery for every board.
+        let attached = catch_unwind(AssertUnwindSafe(|| self.hw.attach(dev.key)))
+            .unwrap_or_else(|p| Err(panicked(&*p).into()));
+        match attached {
             Ok(board) => {
                 self.generation += 1;
                 let (tx, rx) = mpsc::channel();
@@ -466,15 +471,47 @@ fn board_thread(
     shared: &Shared,
     generation: u64,
 ) {
+    // Every end but a requested one must report `Died`, a panic included: otherwise the
+    // board stays listed as attached with nobody serving it.
+    if let Err(error) = caught(|| serve_board(id, &mut *board, inbox, shared)) {
+        eprintln!("board {id}: {error}; re-attaching");
+        drop(board);
+        let _ = shared.events.send(Event::Died(id.to_owned(), generation));
+    }
+}
+
+/// Run `f`, turning a panic into an error.
+fn caught<T, E: ToString>(f: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(p) => Err(panicked(&*p)),
+    }
+}
+
+fn panicked(payload: &(dyn Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    format!("panicked: {}", message.unwrap_or("no message"))
+}
+
+/// Serve one board until it is told to quit. An `Err` is a hardware error.
+fn serve_board(
+    id: &str,
+    board: &mut dyn Board,
+    inbox: &mpsc::Receiver<Msg>,
+    shared: &Shared,
+) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
     let mut last_epoch = None;
-    let error = loop {
+    loop {
         match inbox.try_recv() {
-            Ok(Msg::Cmd(cmd)) => match run(id, &mut *board, cmd, shared) {
-                Ok(()) => continue,
-                Err(e) => break e,
-            },
-            Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return,
+            Ok(Msg::Cmd(cmd)) => {
+                run(id, board, cmd, shared)?;
+                continue;
+            }
+            Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => {}
         }
         let epoch = {
@@ -484,14 +521,14 @@ fn board_thread(
         };
         // The ring was cleared (a private lease started or ended): bytes still in the
         // tty buffer belong to the old lease, so drop them too.
-        if last_epoch.is_some_and(|e| e != epoch)
-            && let Err(e) = board.clear_input()
-        {
-            break format!("serial clear: {e}");
+        if last_epoch.is_some_and(|e| e != epoch) {
+            board
+                .clear_input()
+                .map_err(|e| format!("serial clear: {e}"))?;
         }
         last_epoch = Some(epoch);
         match board.read(&mut buf) {
-            Ok(0) => break "serial port closed".into(),
+            Ok(0) => return Err("serial port closed".into()),
             Ok(n) => {
                 let mut st = shared.lock();
                 let now = Instant::now();
@@ -503,12 +540,9 @@ fn board_thread(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => break format!("serial read: {e}"),
+            Err(e) => return Err(format!("serial read: {e}")),
         }
-    };
-    eprintln!("board {id}: {error}; re-attaching");
-    drop(board);
-    let _ = shared.events.send(Event::Died(id.to_owned(), generation));
+    }
 }
 
 /// Run one command. An `Err` is a hardware error: the caller drops the board.
@@ -527,15 +561,26 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
         let _ = cmd.reply.send(Err(e));
         return Ok(());
     }
-    let result = match &cmd.op {
-        Op::Flash(image) => board
-            .flash(image)
-            .map_err(|e| format!("flash state unknown: {e}")),
-        Op::Reset => board.reset().map_err(|e| format!("reset failed: {e}")),
-        Op::Write(data) => board
-            .write(data)
-            .map_err(|e| format!("serial write failed: {e}")),
+    // Outer error: the hardware failed. Inner: refused, the board is fine.
+    let result: Result<Result<(), ApiError>, String> = match &cmd.op {
+        Op::Flash(image) => match caught(|| board.check_image(image)) {
+            Err(e) => Ok(Err(ApiError::bad_request(format!("bad image: {e}")))),
+            Ok(()) => caught(|| board.flash(image).map(Ok))
+                .map_err(|e| format!("flash state unknown: {e}")),
+        },
+        Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
+        Op::Write(data) => caught(|| match board.write(data) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Ok(Err(ApiError::write_timeout()))
+            }
+            r => r.map(Ok),
+        })
+        .map_err(|e| format!("serial write failed: {e}")),
     };
-    let _ = cmd.reply.send(result.clone().map_err(ApiError::hardware));
-    result
+    let (reply, end) = match result {
+        Ok(reply) => (reply, Ok(())),
+        Err(e) => (Err(ApiError::hardware(e.clone())), Err(e)),
+    };
+    let _ = cmd.reply.send(reply);
+    end
 }

@@ -51,7 +51,7 @@ pub enum BoardState {
 /// A connected board.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
-    /// USB serial number, for example `80:B5:4E:E9:98:74`.
+    /// USB serial number, for example `02:00:00:00:00:01`.
     pub id: String,
     /// `esp32s3` once attached; for an unsupported board, what its IDCODE scan found.
     pub chip: Option<String>,

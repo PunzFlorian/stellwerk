@@ -259,10 +259,10 @@ impl ProtocolHandler {
         } else {
             // Just returning here would end us up with Invalid IDCODE.
             for _ in 0..16 {
-                this.shift_bit(true, true, false).unwrap();
+                this.shift_bit(true, true, false).map_err(setup_error)?;
             }
 
-            this.flush().unwrap();
+            this.flush().map_err(setup_error)?;
             this.response.clear();
 
             if flush_ep(&mut this) {
@@ -570,6 +570,13 @@ pub(super) fn list_espjtag_devices() -> Vec<ProbeListItem> {
             tracing::warn!("error listing ESP USB JTAG devices: {e}");
             vec![]
         }
+    }
+}
+
+fn setup_error(e: DebugProbeError) -> ProbeCreationError {
+    match e {
+        DebugProbeError::Usb(e) => ProbeCreationError::Usb(e),
+        _ => ProbeCreationError::Other("JTAG setup failed"),
     }
 }
 

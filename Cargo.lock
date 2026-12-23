@@ -2174,6 +2174,7 @@ dependencies = [
 name = "stellwerk-hw"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nusb",
  "probe-rs",
  "probe-rs-espressif",

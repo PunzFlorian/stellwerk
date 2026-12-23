@@ -25,6 +25,8 @@ pub enum Behaviour {
     Unsupported,
     /// Attach fails; the daemon keeps retrying.
     Fail,
+    /// Attach panics.
+    Panic,
 }
 
 #[derive(Default)]
@@ -35,8 +37,16 @@ pub struct World {
     pub log: Vec<String>,
     /// Bytes the board will "send" on its serial port.
     pub input: VecDeque<u8>,
+    /// The next flash is refused for a bad file.
+    pub bad_image: bool,
     /// The next flash fails.
     pub fail_flash: bool,
+    /// The next flash panics.
+    pub panic_flash: bool,
+    /// The next serial write times out.
+    pub block_write: bool,
+    /// The next serial read panics.
+    pub panic_read: bool,
 }
 
 /// The fake [`Hw`]; clones share one [`World`].
@@ -69,6 +79,7 @@ impl Hw for Fake {
         match behaviour {
             Behaviour::Held => Err(AttachError::HeldElsewhere),
             Behaviour::Unsupported => Err(AttachError::Unsupported("IDCODE [0x00005c25]".into())),
+            Behaviour::Panic => panic!("fake attach panic"),
             Behaviour::Fail => Err("no CDC port".into()),
             Behaviour::Ok => {
                 w.attaches += 1;
@@ -87,10 +98,20 @@ impl Drop for FakeBoard {
 }
 
 impl Board for FakeBoard {
+    fn check_image(&self, image: &IdfImage) -> Result<()> {
+        if std::mem::take(&mut self.0.world().bad_image) {
+            return Err(format!("{}: not found", image.bootloader.display()).into());
+        }
+        Ok(())
+    }
+
     fn flash(&mut self, image: &IdfImage) -> Result<()> {
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {
             return Err("usb transfer failed".into());
+        }
+        if std::mem::take(&mut w.panic_flash) {
+            panic!("fake flash panic");
         }
         w.log.push(format!("flash {}", image.elf.display()));
         Ok(())
@@ -103,6 +124,9 @@ impl Board for FakeBoard {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut w = self.0.world();
+        if std::mem::take(&mut w.panic_read) {
+            panic!("fake read panic");
+        }
         if w.input.is_empty() {
             drop(w);
             std::thread::sleep(Duration::from_millis(2));
@@ -117,7 +141,11 @@ impl Board for FakeBoard {
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         let text = String::from_utf8_lossy(data).into_owned();
-        self.0.world().log.push(format!("write {text}"));
+        let mut w = self.0.world();
+        if std::mem::take(&mut w.block_write) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        w.log.push(format!("write {text}"));
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use super::*;
 
-const B: &str = "80:B5:4E:E9:98:74";
+const B: &str = "02:00:00:00:00:01";
 const TTL: Duration = Duration::from_secs(600);
 
 fn secs(s: u64) -> Duration {

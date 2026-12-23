@@ -94,6 +94,10 @@ JTAG interface open. Close it; the daemon claims the board once it is free.
 `no live lease for this token`: the lease ran out or was released, or the token is
 wrong. Claim again; if someone else has the board by now, the claim says who.
 
+`serial write timed out, part of it may still arrive: the firmware is not reading its console`:
+the firmware took none of the input for 2 seconds. The board stays attached. A few
+kilobytes may still reach the firmware once it reads again, even after a reset.
+
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
 

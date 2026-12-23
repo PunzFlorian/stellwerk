@@ -4,6 +4,8 @@
 //! [`scan`] and [`Esp32Board::attach`].
 
 use std::collections::HashSet;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -14,13 +16,17 @@ use probe_rs::probe::{JtagAccess, Probe};
 use probe_rs::{Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use probe_rs_espressif::image_format::IdfLoader;
-use serialport::{SerialPort, SerialPortType};
+use serialport::{ClearBuffer, SerialPort, SerialPortType, TTYPort};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
 const ESPRESSIF_VID: u16 = 0x303a;
 const USB_SERIAL_JTAG_PID: u16 = 0x1001;
+
+/// How long a serial write may go without the firmware taking any of it. A slow write
+/// that keeps moving may take longer; the board thread does nothing else meanwhile.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// ESP-IDF image layout for a flash: second-stage bootloader, partition table and the
 /// app partition the ELF goes to.
@@ -43,7 +49,7 @@ pub struct Esp32Board {
     device: nusb::Device,
     // Each session gets a clone; the OS claim ends only when this one drops too.
     jtag: nusb::Interface,
-    pub cdc: Box<dyn SerialPort>,
+    pub cdc: TTYPort,
     pub cdc_path: String,
 }
 
@@ -187,27 +193,49 @@ impl Esp32Board {
     }
 
     /// Drop CDC input the OS has buffered but nobody has read yet.
-    pub fn clear_input(&mut self) -> std::io::Result<()> {
-        Ok(self.cdc.clear(serialport::ClearBuffer::Input)?)
+    pub fn clear_input(&mut self) -> io::Result<()> {
+        Ok(self.cdc.clear(ClearBuffer::Input)?)
+    }
+
+    /// Send `data` to the CDC port. `TimedOut`: the firmware stopped taking it.
+    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        write_within(&mut self.cdc, data, WRITE_TIMEOUT)
     }
 
     pub fn reset(&mut self) -> Result<()> {
         self.with_session(|s| Ok(s.core(0)?.reset()?))
     }
 
+    /// Check the files of `image` without touching the board. Like espflash, it panics on
+    /// some broken files.
+    pub fn check_image(&self, image: &IdfImage) -> Result<()> {
+        check_image(&self.chip, image)
+    }
+
     /// Write `image` and reset. Touches only the sectors the image covers.
     pub fn flash(&mut self, image: &IdfImage) -> Result<()> {
         self.with_session(|s| {
-            let loader = IdfLoader {
-                bootloader: Some(image.bootloader.clone()),
-                partition_table: Some(image.partition_table.clone()),
-                target_app_partition: Some(image.app_partition.clone()),
-                ..Default::default()
-            };
-            download(s, &image.elf, loader)?;
+            download(s, &image.elf, loader(image))?;
             Ok(s.core(0)?.reset()?)
         })
     }
+}
+
+fn loader(image: &IdfImage) -> IdfLoader {
+    IdfLoader {
+        bootloader: Some(image.bootloader.clone()),
+        partition_table: Some(image.partition_table.clone()),
+        target_app_partition: Some(image.app_partition.clone()),
+        ..Default::default()
+    }
+}
+
+fn check_image(chip: &str, image: &IdfImage) -> Result<()> {
+    // espflash does not name the file it cannot read.
+    for p in [&image.elf, &image.bootloader, &image.partition_table] {
+        std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    loader(image).check(chip, &std::fs::read(&image.elf)?)
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -222,7 +250,7 @@ fn read_idcodes(device: &nusb::Device, jtag: &nusb::Interface) -> Result<Vec<u32
 
 /// Find and open the CDC port of the board with USB serial `serial`. Not found is
 /// `Io(NotFound)`; a port another process holds is `NoDevice`.
-fn open_cdc(serial: &str) -> serialport::Result<(Box<dyn SerialPort>, String)> {
+fn open_cdc(serial: &str) -> serialport::Result<(TTYPort, String)> {
     let path = serialport::available_ports()?
         .into_iter()
         .find(|p| {
@@ -241,8 +269,58 @@ fn open_cdc(serial: &str) -> serialport::Result<(Box<dyn SerialPort>, String)> {
     // dropping any clone runs TIOCNXCL and ends exclusivity for the whole tty.
     let cdc = serialport::new(&path, 115_200)
         .timeout(Duration::from_millis(100))
-        .open()?;
+        .open_native()?;
+    set_nonblocking(&cdc)?;
     Ok((cdc, path))
+}
+
+/// serialport opens the tty blocking, so a write larger than the free buffer space would
+/// ignore the port's timeout.
+fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
+    let fd = port.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `port` keeps open.
+    let ok = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Write `data` to a non-blocking `port` and wait until the OS has passed it on. Gives up
+/// after about `limit` in which no byte left the tty's queue. On a timeout the tty's queue is dropped, but not what the USB
+/// driver already took: on macOS about 3 KB reached the firmware after its next reset.
+/// Not `flush()`: that is tcdrain, which has no timeout.
+fn write_within(port: &mut TTYPort, mut data: &[u8], limit: Duration) -> io::Result<()> {
+    use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    let mut deadline = Instant::now() + limit;
+    let mut least_left = usize::MAX;
+    loop {
+        if !data.is_empty() {
+            match port.write(data) {
+                Ok(n) => data = &data[n..],
+                Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Counts the queue too: a full tty may take no new bytes until it is half empty.
+        let left = data.len() + port.bytes_to_write()? as usize;
+        if left == 0 {
+            return Ok(());
+        }
+        if left < least_left {
+            least_left = left;
+            deadline = Instant::now() + limit;
+        } else if Instant::now() >= deadline {
+            port.clear(ClearBuffer::Output)?;
+            return Err(TimedOut.into());
+        }
+    }
 }
 
 /// Every flash goes through here. The esp32s3 flash algorithm erases 64 KiB sectors, so
@@ -271,6 +349,155 @@ mod tests {
     fn parse_idcodes_s3_two_taps_then_fill() {
         let bits = bits_of(&[(ESP32S3_IDCODE, 32), (ESP32S3_IDCODE, 32), (u32::MAX, 32)]);
         assert_eq!(parse_idcodes(&bits), [ESP32S3_IDCODE, ESP32S3_IDCODE]);
+    }
+
+    /// More than any OS buffers for a pty.
+    const LARGE: usize = 1 << 20;
+
+    fn pty() -> (TTYPort, TTYPort) {
+        let (mut far, mut port) = TTYPort::pair().unwrap();
+        for p in [&mut far, &mut port] {
+            p.set_timeout(Duration::from_millis(100)).unwrap();
+        }
+        set_nonblocking(&port).unwrap();
+        (far, port)
+    }
+
+    #[test]
+    fn write_nobody_reads_times_out() {
+        let (_far, mut port) = pty();
+        let start = Instant::now();
+        let e = write_within(&mut port, &vec![b'x'; LARGE], Duration::from_millis(300));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(port.bytes_to_write().unwrap(), 0);
+    }
+
+    #[test]
+    fn write_arrives_complete() {
+        use std::io::Read;
+        let (mut far, mut port) = pty();
+        let reader = std::thread::spawn(move || {
+            let (mut got, mut buf) = (0, [0; 4096]);
+            while got < LARGE {
+                got += far.read(&mut buf).unwrap();
+            }
+            got
+        });
+        write_within(&mut port, &vec![b'x'; LARGE], Duration::from_secs(20)).unwrap();
+        assert_eq!(reader.join().unwrap(), LARGE);
+    }
+
+    #[test]
+    fn write_slow_reader_outlasts_the_limit() {
+        use std::io::Read;
+        const LEN: usize = 32 << 10;
+        let limit = Duration::from_millis(500);
+        let (mut far, mut port) = pty();
+        let reader = std::thread::spawn(move || {
+            let (mut got, mut buf) = (0, [0; 1024]);
+            while got < LEN {
+                std::thread::sleep(Duration::from_millis(50));
+                got += far.read(&mut buf).unwrap();
+            }
+            got
+        });
+        let start = Instant::now();
+        write_within(&mut port, &[b'x'; LEN], limit).unwrap();
+        assert!(start.elapsed() > limit);
+        assert_eq!(reader.join().unwrap(), LEN);
+    }
+
+    /// An ELF for Xtensa with no code and one section, named so that espflash accepts it.
+    fn tiny_elf() -> Vec<u8> {
+        let names = b"\0.rodata_desc\0\0\0";
+        let mut elf = vec![0u8; 52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        for (at, v) in [(16, 2), (18, 94), (20, 1), (32, 52 + 16), (40, 52)] {
+            elf[at] = v;
+        }
+        // Section header size, count, and the index of the name table.
+        for (at, v) in [(46, 40), (48, 2), (50, 1)] {
+            elf[at] = v;
+        }
+        elf.extend(names);
+        elf.extend([0; 40]);
+        for v in [1u32, 3, 0, 0, 52, names.len() as u32, 0, 0, 1, 0] {
+            elf.extend(v.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn check_image_finds_bad_files() {
+        let dir = std::env::temp_dir().join(format!("stellwerk-hw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, data: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        };
+        // Header with one 16-byte segment, then padding, checksum and hash.
+        let mut boot = vec![0u8; 96];
+        (boot[0], boot[1], boot[28]) = (0xe9, 1, 16);
+        let table = b"nvs,data,nvs,0x9000,0x6000,\nfactory,app,factory,0x10000,0x700000,\n";
+        let good = || IdfImage {
+            elf: file("app.elf", &tiny_elf()),
+            bootloader: file("boot.bin", &boot),
+            partition_table: file("table.csv", table),
+            app_partition: "factory".into(),
+        };
+        let check = |image: IdfImage| {
+            std::panic::catch_unwind(|| check_image("esp32s3", &image).map_err(|e| e.to_string()))
+                .unwrap_or_else(|_| Err("panicked".into()))
+        };
+        assert_eq!(check(good()), Ok(()));
+
+        let missing = dir.join("missing.bin");
+        let bad = [
+            IdfImage {
+                elf: missing.clone(),
+                ..good()
+            },
+            IdfImage {
+                bootloader: missing.clone(),
+                ..good()
+            },
+            IdfImage {
+                partition_table: missing.clone(),
+                ..good()
+            },
+        ];
+        for image in bad {
+            let e = check(image).unwrap_err();
+            assert!(e.starts_with(&missing.display().to_string()), "{e}");
+        }
+        let bad = [
+            IdfImage {
+                elf: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                bootloader: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                bootloader: file("short", &boot[..40]),
+                ..good()
+            },
+            IdfImage {
+                partition_table: file("empty", b""),
+                ..good()
+            },
+            IdfImage {
+                app_partition: "ota_7".into(),
+                ..good()
+            },
+        ];
+        for image in bad {
+            assert!(check(image).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::client::{Client, Error};
 use crate::mcp;
 use crate::tests::McpClient;
 
-const B: &str = "80:B5:4E:E9:98:74";
+const B: &str = "02:00:00:00:00:01";
 /// Generous, for loaded CI machines; waits end as soon as their condition holds.
 const DEADLINE: Duration = Duration::from_secs(10);
 

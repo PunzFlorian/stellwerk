@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use crate::daemon::{self, Shared};
 use crate::fake::{Behaviour, Fake, TIMING};
 
-const B: &str = "80:B5:4E:E9:98:74";
+const B: &str = "02:00:00:00:00:01";
 
 struct Daemon {
     app: Router,
@@ -105,6 +105,25 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("{id} never became {state}: {}", self.board(id).await);
+    }
+
+    /// The board was dropped and attached a second time, and the lease still works.
+    async fn wait_reattached(&self, token: &str) {
+        for _ in 0..300 {
+            if self.fake.world().attaches == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.fake.world().attaches, 2);
+        self.wait_state(B, "attached").await;
+        self.reset_works(token).await;
+    }
+
+    async fn reset_works(&self, token: &str) {
+        let uri = format!("/boards/{B}/reset");
+        let (s, _, _) = self.call(Method::POST, &uri, Some(token), None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
     }
 
     async fn claim(&self, read: &str, ttl: u64) -> String {
@@ -281,19 +300,82 @@ async fn failed_flash_reattaches_and_keeps_lease() {
             .contains("flash state unknown"),
         "{v}"
     );
-    for _ in 0..300 {
-        if d.fake.world().attaches == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(d.fake.world().attaches, 2);
+    d.wait_reattached(&token).await;
+}
+
+#[tokio::test]
+async fn panic_in_flash_answers_and_reattaches() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
-    let reset = format!("/boards/{B}/reset");
+    let token = d.claim("public", 600).await;
+    d.fake.world().panic_flash = true;
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
-        d.call(Method::POST, &reset, Some(&token), None).await.0,
-        StatusCode::NO_CONTENT
+        v["message"],
+        "flash state unknown: panicked: fake flash panic"
     );
+    d.wait_reattached(&token).await;
+}
+
+#[tokio::test]
+async fn panic_in_attach_does_not_stop_discovery() {
+    let d = start(&[(B, 1, Behaviour::Panic)], false);
+    d.wait_state(B, "detached").await;
+    let uri = format!("/boards/{B}/attach");
+    let (s, v) = d.json(Method::POST, &uri, None, None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["message"], "attach failed: panicked: fake attach panic");
+    // Discovery still runs and retries.
+    d.fake.world().devices[0].2 = Behaviour::Ok;
+    d.wait_state(B, "attached").await;
+}
+
+#[tokio::test]
+async fn bad_image_is_refused_before_the_board_is_touched() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().bad_image = true;
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(
+        (s, v["code"].as_str(), v["message"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("bad_request"),
+            Some("bad image: /fw/bl.bin: not found")
+        )
+    );
+    assert!(d.fake.world().log.is_empty());
+    d.reset_works(&token).await;
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
+async fn write_timeout_keeps_the_board() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().block_write = true;
+    let serial = format!("/boards/{B}/serial");
+    let (s, v) = d
+        .json(Method::POST, &serial, Some(&token), Some(json!("help")))
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::GATEWAY_TIMEOUT, Some("write_timeout"))
+    );
+    d.reset_works(&token).await;
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
+async fn panic_outside_a_command_reattaches() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().panic_read = true;
+    d.wait_reattached(&token).await;
 }
 
 #[tokio::test]

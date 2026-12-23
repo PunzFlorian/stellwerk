@@ -91,14 +91,14 @@ fn discover_columns_align() {
     ]);
     assert_eq!(
         table,
-        "80:B5:4E:E9:98:74  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
+        "02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
          AA:02              IDCODE [0x5c25]  unsupported  -\n\
          AA:03              -                absent       -\n"
     );
     assert_eq!(board_table(&[]), "");
 }
 
-const ID: &str = "80:B5:4E:E9:98:74";
+const ID: &str = "02:00:00:00:00:01";
 const TOKEN: &str = "00112233445566778899aabbccddeeff";
 /// Token of board `flaky`: every renew of it fails.
 const FLAKY: &str = "ffffffffffffffffffffffffffffffff";
