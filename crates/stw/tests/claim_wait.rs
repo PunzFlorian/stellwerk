@@ -141,11 +141,12 @@ async fn time_limit_exits_3() {
 }
 
 #[tokio::test]
-async fn ctrl_c_leaves_the_line() {
+async fn ended_by_a_signal_leaves_the_line() {
     let d = start().await;
     let t = d.claim(&["--holder", "alice"]).await;
     let (mut child, _stderr) = d.waiter().await;
-    signal(&child, "-INT").await;
+    // Not SIGINT: a test run in the background (`cargo test &`) has it ignored.
+    signal(&child, "-TERM").await;
     assert!(!child.wait().await.unwrap().success());
     tokio::time::sleep(Duration::from_millis(200)).await;
     d.release(&t).await;
