@@ -81,9 +81,13 @@ impl fmt::Display for LeaseError {
         match self {
             LeaseError::Busy(l) => write!(
                 f,
-                "busy, held by {} ({}, expires in {}s)",
+                "busy, held by {} ({}, {}expires in {}s)",
                 l.holder,
                 l.purpose,
+                match l.read {
+                    ReadPolicy::Public => "",
+                    ReadPolicy::Private => "private read, ",
+                },
                 l.expires_in.as_secs()
             ),
             LeaseError::NotHeld => f.write_str("no live lease for this token"),

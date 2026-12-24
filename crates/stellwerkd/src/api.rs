@@ -111,8 +111,9 @@ async fn claim(
         .reg
         .claim(
             &id,
-            req.holder,
-            req.purpose,
+            // One line each, and no terminal escapes: clients print them as they are.
+            req.holder.replace(char::is_control, " "),
+            req.purpose.replace(char::is_control, " "),
             read,
             Duration::from_secs(req.ttl_secs),
             secret,

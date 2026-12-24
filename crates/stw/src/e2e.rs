@@ -196,13 +196,31 @@ async fn busy_names_holder_and_purpose() {
     );
     assert!(
         e.message
-            .starts_with("busy, held by alice (alice testing, expires in "),
+            .starts_with("busy, held by alice (alice testing, private read, expires in "),
         "{}",
         e.message
     );
     // A private lease keeps its output from everyone else.
     let e = api(d.c.read_serial(B, None, 0, 0).await.unwrap_err());
     assert_eq!(e.code, "busy");
+}
+
+#[tokio::test]
+async fn control_characters_in_a_claim_become_spaces() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let req = proto::ClaimRequest {
+        holder: "al\x1b[31mice".into(),
+        purpose: "fix\nAA:02\tä".into(),
+        read: ReadPolicy::Public,
+        ttl_secs: 60,
+    };
+    d.c.claim(B, &req).await.unwrap();
+    let lease = d.board(B).await.unwrap().lease.unwrap();
+    assert_eq!(
+        (lease.holder.as_str(), lease.purpose.as_str()),
+        ("al [31mice", "fix AA:02 ä")
+    );
 }
 
 #[tokio::test]
