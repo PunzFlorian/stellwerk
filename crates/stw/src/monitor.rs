@@ -27,7 +27,8 @@ pub enum Lease {
     Claim(ClaimRequest),
 }
 
-/// Runs under `lease`. A board busy under a public lease is tailed read-only.
+/// Runs under `lease`. A board busy under a public lease, or free but with others waiting
+/// in line for it (then `busy` has no lease), is tailed read-only.
 /// Shows output from now on, not what was buffered.
 /// Ends on Ctrl-C or SIGTERM, also while the daemon has not answered a request. Stdin
 /// EOF only stops sending. In the background, as in `stw monitor B > log &`, it keeps
@@ -56,7 +57,7 @@ pub async fn run(c: &Client, id: &str, lease: Lease) -> crate::Result<()> {
                     if b.code == "busy"
                         && b.lease
                             .as_ref()
-                            .is_some_and(|l| l.read == ReadPolicy::Public) =>
+                            .is_none_or(|l| l.read == ReadPolicy::Public) =>
                 {
                     eprintln!("stw: {}; tailing read-only", b.message);
                     (None, false)

@@ -65,6 +65,33 @@ pub struct Serial {
     pub data: Vec<u8>,
 }
 
+/// A claim that waits in line. After `Granted`, renew the lease before dropping this:
+/// until then, the daemon releases it when the connection closes.
+pub struct Line {
+    resp: Response,
+    buf: Vec<u8>,
+}
+
+impl Line {
+    /// The next event; `Failed` is returned as an error.
+    pub async fn next(&mut self) -> Result<proto::LineEvent> {
+        let end = loop {
+            if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+                break i;
+            }
+            match self.resp.chunk().await? {
+                Some(c) => self.buf.extend_from_slice(&c),
+                None => return Err(generic("stellwerkd ended the wait".into())),
+            }
+        };
+        let line: Vec<u8> = self.buf.drain(..=end).collect();
+        match parse(&line)? {
+            proto::LineEvent::Failed(e) => Err(Error::Api(e)),
+            event => Ok(event),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -98,6 +125,22 @@ impl Client {
     pub async fn claim(&self, id: &str, req: &proto::ClaimRequest) -> Result<proto::ClaimResponse> {
         let r = self.http.post(url(id, "lease")).json(req);
         json(self.send(r).await?).await
+    }
+
+    /// Like [`Client::claim`], but waits in line while the board is busy, at most
+    /// `limit_secs`. Dropping the [`Line`] leaves the line.
+    pub async fn wait_in_line(
+        &self,
+        id: &str,
+        req: &proto::ClaimRequest,
+        limit_secs: Option<u64>,
+    ) -> Result<Line> {
+        let mut u = url(id, "line");
+        if let Some(s) = limit_secs {
+            u.set_query(Some(&format!("limit_secs={s}")));
+        }
+        let resp = self.send(self.http.post(u).json(req)).await?;
+        Ok(Line { resp, buf: vec![] })
     }
 
     pub async fn renew(&self, id: &str, token: &str, ttl_secs: u64) -> Result<proto::LeaseInfo> {
@@ -201,8 +244,11 @@ impl Client {
 
 /// Not `Response::json`: its error does not tell a lost connection from a bad body.
 async fn json<T: DeserializeOwned>(resp: Response) -> Result<T> {
-    let body = resp.bytes().await?;
-    serde_json::from_slice(&body)
+    parse(&resp.bytes().await?)
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body)
         .map_err(|e| generic(format!("unexpected answer from stellwerkd: {e}")))
 }
 

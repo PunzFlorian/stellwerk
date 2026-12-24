@@ -50,6 +50,15 @@ impl ApiError {
         )
     }
 
+    /// The board is free, but not for a claim that is not next in line.
+    pub fn line() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "busy",
+            "busy, others are waiting in line for it",
+        )
+    }
+
     pub fn write_timeout() -> Self {
         Self::new(
             StatusCode::GATEWAY_TIMEOUT,
@@ -90,14 +99,19 @@ impl From<LeaseError> for ApiError {
     }
 }
 
+impl From<ApiError> for proto::ErrorBody {
+    fn from(e: ApiError) -> Self {
+        Self {
+            code: e.code.into(),
+            message: e.message,
+            lease: e.lease,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = proto::ErrorBody {
-            code: self.code.into(),
-            message: self.message,
-            lease: self.lease,
-        };
-        (self.status, Json(body)).into_response()
+        (self.status, Json(proto::ErrorBody::from(self))).into_response()
     }
 }
 

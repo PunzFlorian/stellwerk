@@ -75,6 +75,21 @@ pub struct ClaimResponse {
     pub lease: LeaseInfo,
 }
 
+/// One line of the answer to `POST /boards/{id}/line`, as JSON. That request takes a
+/// [`ClaimRequest`] and, as `limit_secs` in the query, how long to wait; without it there
+/// is no limit. Closing the connection leaves the line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEvent {
+    /// Sent once, if the board is busy: `place` 1 is next, `busy` says who holds it.
+    Waiting { place: usize, busy: ErrorBody },
+    /// The client has the lease. It must renew it before it closes the connection:
+    /// until then, the daemon takes the client for gone and releases the lease.
+    Granted(ClaimResponse),
+    /// The wait is over without a lease.
+    Failed(ErrorBody),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewRequest {
     pub ttl_secs: u64,

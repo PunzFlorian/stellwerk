@@ -1,19 +1,21 @@
 //! HTTP API, served over a Unix socket.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_lite::{StreamExt, stream};
 use serde::Deserialize;
-use stellwerk_core::{LeaseError, ReadPolicy, Token};
+use stellwerk_core::{LeaseError, MAX_TTL, ReadPolicy, Token};
 use stellwerk_proto as proto;
 use tokio::sync::oneshot;
 
@@ -23,6 +25,9 @@ use crate::hw::IdfImage;
 
 /// Longest a serial long-poll waits.
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
+/// How often a client waiting in line looks whether it can have the board. A lease can
+/// end in many ways, some without an event, so there is no wake-up.
+const RECHECK: Duration = Duration::from_millis(200);
 
 type Sh = State<Arc<Shared>>;
 type ApiResult<T> = Result<T, ApiError>;
@@ -33,6 +38,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/boards/{id}/attach", post(attach))
         .route("/boards/{id}/detach", post(detach))
         .route("/boards/{id}/lease", post(claim).put(renew).delete(release))
+        .route("/boards/{id}/line", post(wait_in_line))
         .route("/boards/{id}/flash", post(flash))
         .route("/boards/{id}/reset", post(reset))
         .route("/boards/{id}/serial", get(read_serial).post(write_serial))
@@ -99,32 +105,183 @@ async fn claim(
     body: Result<Json<proto::ClaimRequest>, JsonRejection>,
 ) -> ApiResult<Json<proto::ClaimResponse>> {
     let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let token = new_token()?;
+    let mut st = sh.lock();
+    Ok(Json(try_claim(&mut st, &id, &req, &token, Instant::now())?))
+}
+
+fn new_token() -> ApiResult<Token> {
     let mut secret = [0u8; 16];
     getrandom::fill(&mut secret).map_err(|e| ApiError::hardware(format!("getrandom: {e}")))?;
+    Ok(Token::from_bytes(secret))
+}
+
+/// Claim board `id` under `token`, unless someone else is next in line for it.
+fn try_claim(
+    st: &mut crate::daemon::State,
+    id: &str,
+    req: &proto::ClaimRequest,
+    token: &Token,
+    now: Instant,
+) -> ApiResult<proto::ClaimResponse> {
+    let next = st.lines.get(id).and_then(|l| l.front());
+    if next.is_some_and(|t| t != token) {
+        return Err(match st.reg.check(id, None, now) {
+            Err(e) if e != LeaseError::NotHeld => not_ready(st, id, e),
+            _ => ApiError::line(),
+        });
+    }
     let read = match req.read {
         proto::ReadPolicy::Public => ReadPolicy::Public,
         proto::ReadPolicy::Private => ReadPolicy::Private,
     };
-    let mut st = sh.lock();
-    let now = Instant::now();
     let token = st
         .reg
         .claim(
-            &id,
+            id,
             // One line each, and no terminal escapes: clients print them as they are.
             req.holder.replace(char::is_control, " "),
             req.purpose.replace(char::is_control, " "),
             read,
             Duration::from_secs(req.ttl_secs),
-            secret,
+            *token.as_bytes(),
             now,
         )
-        .map_err(|e| not_ready(&st, &id, e))?;
-    st.lease_changed(&id, now);
-    Ok(Json(proto::ClaimResponse {
+        .map_err(|e| not_ready(st, id, e))?;
+    st.lease_changed(id, now);
+    Ok(proto::ClaimResponse {
         token: to_hex(token.as_bytes()),
-        lease: current_lease(&st.reg, &id, now)?,
-    }))
+        lease: current_lease(&st.reg, id, now)?,
+    })
+}
+
+#[derive(Deserialize)]
+struct LineQuery {
+    limit_secs: Option<u64>,
+}
+
+/// Claim a board; if it is busy, wait in line for it. Answers in lines of JSON, see
+/// [`proto::LineEvent`].
+async fn wait_in_line(
+    State(sh): Sh,
+    Path(id): Path<String>,
+    query: Result<Query<LineQuery>, QueryRejection>,
+    body: Result<Json<proto::ClaimRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Query(q) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    // A claim on a busy board does not look at the TTL. Refuse it now, not after the wait.
+    if !(1..=MAX_TTL.as_secs()).contains(&req.ttl_secs) {
+        return Err(LeaseError::InvalidTtl.into());
+    }
+    let limit = q.limit_secs.map(Duration::from_secs);
+    let place = Place {
+        deadline: limit.and_then(|l| Instant::now().checked_add(l)),
+        token: new_token()?,
+        sh,
+        id,
+        req,
+    };
+    let first = place.join()?;
+    // The stream owns the place, so a closed connection drops it.
+    let rest = stream::unfold(place, |p| async {
+        let event = p.next().await?;
+        Some((event, p))
+    });
+    let lines = stream::once(first).chain(rest).map(|event| {
+        let mut line = serde_json::to_vec(&event).expect("plain data");
+        line.push(b'\n');
+        Ok::<_, Infallible>(line)
+    });
+    Ok(Response::new(Body::from_stream(lines)))
+}
+
+/// One client's place in the line for a board. Dropped when its connection closes: then
+/// it leaves the line, and a lease it has not confirmed by a renew is released.
+struct Place {
+    sh: Arc<Shared>,
+    id: String,
+    req: proto::ClaimRequest,
+    token: Token,
+    deadline: Option<Instant>,
+}
+
+impl Place {
+    /// Get the lease at once, or join the line if the board is busy.
+    fn join(&self) -> ApiResult<proto::LineEvent> {
+        let mut st = self.sh.lock();
+        match self.claim(&mut st) {
+            Err(e) if e.code == "busy" => {
+                let line = st.lines.entry(self.id.clone()).or_default();
+                line.push_back(self.token.clone());
+                Ok(proto::LineEvent::Waiting {
+                    place: line.len(),
+                    busy: e.into(),
+                })
+            }
+            r => r.map(proto::LineEvent::Granted),
+        }
+    }
+
+    fn claim(&self, st: &mut crate::daemon::State) -> ApiResult<proto::ClaimResponse> {
+        if *self.sh.shutdown.borrow() {
+            return Err(ApiError::shutting_down());
+        }
+        let r = try_claim(st, &self.id, &self.req, &self.token, Instant::now())?;
+        self.leave(st);
+        st.unconfirmed.insert(self.id.clone(), self.token.clone());
+        Ok(r)
+    }
+
+    fn leave(&self, st: &mut crate::daemon::State) {
+        if let Some(line) = st.lines.get_mut(&self.id) {
+            line.retain(|t| *t != self.token);
+        }
+    }
+
+    /// The end of the wait. After that, None: at once if the wait failed, else on
+    /// shutdown. Until then, the open answer shows whether the client is still there.
+    async fn next(&self) -> Option<proto::LineEvent> {
+        let waiting = |st: &crate::daemon::State| {
+            let line = st.lines.get(&self.id);
+            line.is_some_and(|l| l.contains(&self.token))
+        };
+        while waiting(&self.sh.lock()) {
+            tokio::time::sleep(RECHECK).await;
+            let mut st = self.sh.lock();
+            let mut e = match self.claim(&mut st) {
+                Ok(r) => return Some(proto::LineEvent::Granted(r)),
+                Err(e) => e,
+            };
+            // Leased, unplugged, held by another process, or being re-attached.
+            if ["busy", "absent", "held_elsewhere", "hardware"].contains(&e.code) {
+                if self.deadline.is_none_or(|d| Instant::now() < d) {
+                    continue;
+                }
+                e.code = "busy";
+            }
+            self.leave(&mut st);
+            return Some(proto::LineEvent::Failed(e.into()));
+        }
+        if self.sh.lock().unconfirmed.get(&self.id) == Some(&self.token) {
+            let _ = self.sh.shutdown.subscribe().wait_for(|s| *s).await;
+        }
+        None
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut st = self.sh.lock();
+        self.leave(&mut st);
+        if st.unconfirmed.get(&self.id) == Some(&self.token) {
+            st.unconfirmed.remove(&self.id);
+            let now = Instant::now();
+            if st.reg.release(&self.id, &self.token, now).is_ok() {
+                st.lease_changed(&self.id, now);
+            }
+        }
+    }
 }
 
 async fn renew(
@@ -139,6 +296,7 @@ async fn renew(
     let now = Instant::now();
     st.reg
         .renew(&id, &token, Duration::from_secs(req.ttl_secs), now)?;
+    st.unconfirmed.remove(&id);
     Ok(Json(current_lease(&st.reg, &id, now)?))
 }
 

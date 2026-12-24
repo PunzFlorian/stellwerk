@@ -6,7 +6,7 @@
 //! sit behind one std Mutex; `Instant::now()` is read only while holding it.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,6 +54,11 @@ pub struct State {
     pub boards: BTreeMap<String, Entry>,
     /// Serial output per board id. Kept across re-attach so offsets stay monotonic.
     pub rings: HashMap<String, Ring>,
+    /// Clients waiting for a board, next one first, by board id. Each is named by the
+    /// token its lease will have.
+    pub lines: HashMap<String, VecDeque<Token>>,
+    /// Leases granted to a waiting client that has not renewed yet, by board id.
+    pub unconfirmed: HashMap<String, Token>,
 }
 
 pub struct Entry {

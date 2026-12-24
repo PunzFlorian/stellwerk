@@ -67,6 +67,24 @@ fn args_mix_flags_and_positionals() {
 }
 
 #[test]
+fn wait_takes_only_a_duration() {
+    for (argv, wait) in [
+        (&["claim", "--wait", ID][..], ""),
+        (&["claim", ID, "--wait"], ""),
+        (&["claim", "--wait", "10m", ID], "10m"),
+        (&["claim", ID, "--wait", "10m"], "10m"),
+        (&["claim", ID, "--wait", "--private"], ""),
+    ] {
+        let mut a = Args::parse(argv.iter().map(|s| s.to_string()).collect()).unwrap();
+        assert_eq!(a.pos, ["claim", ID], "{argv:?}");
+        assert_eq!(a.get("wait").as_deref(), Some(wait), "{argv:?}");
+    }
+    // Not a duration, so a third positional: a usage error, not a wait without a limit.
+    let a = Args::parse(["claim", ID, "--wait", "10"].map(String::from).into()).unwrap();
+    assert_eq!(a.pos, ["claim", ID, "10"]);
+}
+
+#[test]
 fn discover_columns_align() {
     let board = |id: &str, chip: Option<&str>, state, lease| proto::Board {
         id: id.into(),

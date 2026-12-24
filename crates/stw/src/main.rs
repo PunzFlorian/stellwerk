@@ -24,6 +24,7 @@ const USAGE: &str = "usage:
   stw attach <board>
   stw detach <board>
   stw claim <board> [--ttl 10m] [--purpose <text>] [--private] [--holder <name>]
+            [--wait [<duration>]]
   stw renew <board> --token <t> [--ttl 10m]
   stw release <board> --token <t>
   stw flash <board> --token <t> <elf> --bootloader <bin> --partitions <csv> --app-partition <name>
@@ -31,11 +32,12 @@ const USAGE: &str = "usage:
   stw monitor <board> [--token <t>] [--private] [--purpose <text>] [--holder <name>]
   stw mcp [--holder <name>]
 
-<board> is the USB serial from `stw discover`. Durations: Ns or Nm, at most 10m.
-claim prints the token. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
-$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if the board is already leased, 1 on any other error.";
+<board> is the USB serial from `stw discover`. Durations: Ns or Nm; --ttl at most 10m.
+claim prints the token. With --wait it waits in line for a busy board, without a duration for as
+long as it takes. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
+$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if the board is busy, 1 on any other error.";
 
-/// Flags that take a value; `--private` is the only switch.
+/// Flags that take a value. `--private` takes none, `--wait` an optional duration.
 const VALUE_FLAGS: &[&str] = &[
     "token",
     "ttl",
@@ -84,8 +86,16 @@ async fn run(args: Vec<String>) -> Result<()> {
         ["claim", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
             let req = a.claim("stw claim", ttl);
+            let wait = a.get("wait");
             a.done()?;
-            println!("{}", c.claim(id, &req).await?.token);
+            match wait {
+                None => println!("{}", c.claim(id, &req).await?.token),
+                Some(limit) => {
+                    let limit = Some(limit).filter(|l| !l.is_empty());
+                    let limit = limit.map(|l| parse_ttl(&l)).transpose()?;
+                    claim_waiting(&c, id, &req, limit).await?
+                }
+            }
         }
         ["renew", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
@@ -133,6 +143,30 @@ async fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// Claim, waiting in line while the board is busy; prints the token.
+async fn claim_waiting(
+    c: &Client,
+    id: &str,
+    req: &ClaimRequest,
+    limit_secs: Option<u64>,
+) -> Result<()> {
+    let mut line = c.wait_in_line(id, req, limit_secs).await?;
+    let token = loop {
+        match line.next().await? {
+            proto::LineEvent::Granted(r) => break r.token,
+            proto::LineEvent::Waiting { place, busy } => {
+                eprintln!("stw: {}; waiting, place {place} in line", busy.message)
+            }
+            proto::LineEvent::Failed(_) => unreachable!("next returns it as an error"),
+        }
+    };
+    println!("{token}");
+    // Confirms the lease, with `line` still open. If this process is killed before, the
+    // daemon releases the board.
+    c.renew(id, &token, req.ttl_secs).await?;
+    Ok(())
+}
+
 /// Command line split into positionals and `--flag value` pairs, in any order.
 struct Args {
     pos: Vec<String>,
@@ -147,7 +181,7 @@ impl Args {
             flags: HashMap::new(),
             private: false,
         };
-        let mut it = args.into_iter();
+        let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
             // Here, so that the value of a flag is never taken for one of these.
             match arg.as_str() {
@@ -157,6 +191,11 @@ impl Args {
             }
             match arg.strip_prefix("--") {
                 Some("private") => a.private = true,
+                // Only a duration is its value, so that `--wait <board>` works too.
+                Some("wait") => {
+                    let v = it.next_if(|v| parse_ttl(v).is_ok()).unwrap_or_default();
+                    a.flags.insert("wait".into(), v);
+                }
                 Some(f) if VALUE_FLAGS.contains(&f) => {
                     let v = it.next().ok_or_else(|| format!("--{f} needs a value"))?;
                     a.flags.insert(f.to_owned(), v);
