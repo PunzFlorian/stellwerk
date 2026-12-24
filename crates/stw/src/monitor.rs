@@ -14,6 +14,8 @@ use crate::lease;
 const WAIT_MS: u64 = 20_000;
 /// Pause before a refused release is tried again.
 const RETRY: Duration = Duration::from_millis(100);
+/// Pause before reading the terminal is tried again while in the background.
+const TTY_RETRY: Duration = Duration::from_millis(500);
 /// Longest the exit waits for the lease to be released.
 const RELEASE: Duration = Duration::from_secs(5);
 
@@ -27,8 +29,9 @@ pub enum Lease {
 
 /// Runs under `lease`. A board busy under a public lease is tailed read-only.
 /// Shows output from now on, not what was buffered.
-/// Ends on Ctrl-C or SIGTERM, also while the daemon has not answered a request; stdin
-/// EOF only stops sending, so `stw monitor B > log &` keeps logging.
+/// Ends on Ctrl-C or SIGTERM, also while the daemon has not answered a request. Stdin
+/// EOF only stops sending. In the background, as in `stw monitor B > log &`, it keeps
+/// logging and reads the terminal again after `fg`.
 pub async fn run(c: &Client, id: &str, lease: Lease) -> crate::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
@@ -97,10 +100,19 @@ async fn relay(c: &Client, id: &str, token: Option<&str>) -> client::Result<()> 
     // A plain thread: a tokio stdin read would hold up runtime shutdown until Enter.
     let (tx, mut lines) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
+        // Reading the terminal in the background would stop the whole process. With the
+        // signal ignored, the read fails with EIO instead.
+        // SAFETY: SIG_IGN installs no handler, and nothing else here uses SIGTTIN.
+        unsafe { libc::signal(libc::SIGTTIN, libc::SIG_IGN) };
         for line in std::io::stdin().lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => std::thread::sleep(TTY_RETRY),
+                Err(_) => break,
             }
         }
     });
