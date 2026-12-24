@@ -448,15 +448,21 @@ fn err(code: &str, message: String) -> String {
     json!({"code": code, "message": message}).to_string()
 }
 
-/// A daemon error as the agent sees it: the daemon's `{code, message, lease?}`.
+/// A daemon error as the agent sees it: the daemon's `{code, message, lease?}`, or
+/// `unreachable` if nothing was sent, or `no_answer` if the request may have taken effect.
 fn api(e: client::Error) -> String {
-    let body = match e {
-        client::Error::Api(b) => b,
-        client::Error::Unreachable(_) | client::Error::Http(_) => ErrorBody {
-            code: "unreachable".into(),
-            message: e.to_string(),
-            lease: None,
-        },
+    let (code, message) = match e {
+        client::Error::Api(b) => return json!(b).to_string(),
+        client::Error::Unreachable(_) => ("unreachable", e.to_string()),
+        client::Error::Http(_) => (
+            "no_answer",
+            format!("{e}; the request may still be running or have taken effect"),
+        ),
+    };
+    let body = ErrorBody {
+        code: code.into(),
+        message,
+        lease: None,
     };
     json!(body).to_string()
 }

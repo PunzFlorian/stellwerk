@@ -33,7 +33,7 @@ const USAGE: &str = "usage:
 
 <board> is the USB serial from `stw discover`. Durations: Ns or Nm, at most 10m.
 claim prints the token. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
-$TMPDIR (macOS) or $XDG_RUNTIME_DIR.";
+$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if someone else holds the board, 1 on any other error.";
 
 /// Flags that take a value; `--private` is the only switch.
 const VALUE_FLAGS: &[&str] = &[
@@ -54,7 +54,10 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("stw: {e}");
-            ExitCode::FAILURE
+            match e.downcast_ref() {
+                Some(client::Error::Api(b)) if b.code == "busy" => ExitCode::from(3),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -146,6 +149,12 @@ impl Args {
         };
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
+            // Here, so that the value of a flag is never taken for one of these.
+            match arg.as_str() {
+                "--help" | "-h" => print_and_exit(USAGE),
+                "--version" | "-V" => print_and_exit(concat!("stw ", env!("CARGO_PKG_VERSION"))),
+                _ => {}
+            }
             match arg.strip_prefix("--") {
                 Some("private") => a.private = true,
                 Some(f) if VALUE_FLAGS.contains(&f) => {
@@ -201,6 +210,11 @@ impl Args {
             ttl_secs,
         }
     }
+}
+
+fn print_and_exit(text: &str) -> ! {
+    println!("{text}");
+    std::process::exit(0)
 }
 
 /// `Ns` or `Nm` as seconds. Range checks are the daemon's.

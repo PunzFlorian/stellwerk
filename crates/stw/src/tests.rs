@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use stellwerk_proto::{self as proto, ErrorBody, LeaseInfo, ReadPolicy};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::client::{Client, Error, Serial};
 use crate::{Args, absolute, board_table, lease, mcp, parse_ttl};
@@ -628,4 +628,53 @@ async fn mcp_without_daemon_is_unreachable() {
     let e = m.call("list_boards", json!({})).await.unwrap_err();
     assert_eq!(e["code"], "unreachable");
     m.close().await;
+}
+
+/// Every connection gets `answer` to its request and is closed.
+async fn mcp_list_error(name: &str, answer: &'static str) -> Value {
+    let path = std::env::temp_dir().join(format!("stw-{}-{name}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            assert!(s.read(&mut [0; 4096]).await.unwrap() > 0);
+            s.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let mut m = McpClient::start(Client::new(path.clone()).unwrap(), mcp::IDLE).await;
+    let e = m.call("list_boards", json!({})).await.unwrap_err();
+    m.close().await;
+    let _ = std::fs::remove_file(path);
+    e
+}
+
+#[tokio::test]
+async fn mcp_tells_a_lost_answer_from_a_bad_one() {
+    let e = mcp_list_error("lost", "").await;
+    assert_eq!(e["code"], "no_answer", "{e}");
+    let cut = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n[";
+    let e = mcp_list_error("cut", cut).await;
+    assert_eq!(e["code"], "no_answer", "{e}");
+    let bad = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nnope";
+    let e = mcp_list_error("bad", bad).await;
+    assert_eq!(e["code"], "http", "{e}");
+}
+
+/// The clock is paused, so it jumps to the next timer once nothing else can run.
+#[tokio::test(start_paused = true)]
+async fn only_listing_times_out() {
+    let path = std::env::temp_dir().join(format!("stw-{}-stall.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    // Never accepts, so nothing is ever answered.
+    let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let c = Client::new(path.clone()).unwrap();
+    match c.boards().await.unwrap_err() {
+        Error::Http(e) => assert!(e.is_timeout(), "{e:?}"),
+        e => panic!("{e}"),
+    }
+    let hour = Duration::from_secs(3600);
+    let renew = tokio::time::timeout(hour, c.renew(ID, TOKEN, 60)).await;
+    assert!(renew.is_err(), "{renew:?}");
+    let _ = std::fs::remove_file(path);
 }
