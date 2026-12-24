@@ -2,8 +2,11 @@
 //! A signal is sent once the daemon has seen the request it interrupts, so no test
 //! depends on timing.
 
+use std::io::Write;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -113,8 +116,8 @@ impl Drop for Monitor {
     }
 }
 
-/// Run `stw monitor` with `input` piped to stdin, against a daemon in state `world`.
-async fn start(world: World, input: &str) -> Monitor {
+/// Serve a daemon in state `world` on a fresh socket.
+fn serve(world: World) -> (Arc<Mutex<World>>, PathBuf) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let socket = std::env::temp_dir().join(format!("stw-mon-{}-{n}.sock", std::process::id()));
@@ -125,6 +128,12 @@ async fn start(world: World, input: &str) -> Monitor {
     let app =
         axum::Router::new().fallback(move |method, uri, body| handle(w.clone(), method, uri, body));
     tokio::spawn(async move { axum::serve(listener, app).await });
+    (world, socket)
+}
+
+/// Run `stw monitor` with `input` piped to stdin, against a daemon in state `world`.
+async fn start(world: World, input: &str) -> Monitor {
+    let (world, socket) = serve(world);
     let mut child = Command::new(env!("CARGO_BIN_EXE_stw"))
         .args(["monitor", "B"])
         .env("STELLWERK_SOCKET", &socket)
@@ -250,4 +259,56 @@ async fn refused_release_is_tried_again() {
     m.seen("GET serial").await;
     assert_eq!(m.stop("-INT").await, "");
     assert_eq!(m.count("DELETE lease"), 3);
+}
+
+/// In a shell with job control on a terminal of its own.
+#[tokio::test]
+async fn background_monitor_keeps_logging_and_reads_input_after_fg() {
+    let (world, socket) = serve(World::default());
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills in both descriptors; the other arguments may be null.
+    let r = unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: both were just opened and belong to nobody else.
+    let (master, _slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut terminal = std::fs::File::from(master);
+
+    let mut sh = Command::new("sh");
+    sh.args(["-c", "set -m; \"$0\" monitor B >/dev/null & read go; fg"])
+        .arg(env!("CARGO_BIN_EXE_stw"))
+        .env("STELLWERK_SOCKET", &socket)
+        .kill_on_drop(true);
+    // SAFETY: login_tty only makes system calls: a new session with this terminal.
+    unsafe {
+        sh.pre_exec(move || match libc::login_tty(slave) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    };
+    let m = Monitor {
+        world,
+        child: sh.spawn().unwrap(),
+        socket,
+    };
+
+    // Each output is followed by a new read, unless the terminal stopped the process.
+    m.seen("GET serial").await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = m.count("GET serial");
+        m.world.lock().unwrap().serial.push(b'.');
+        let read = async {
+            while m.count("GET serial") == before {
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        let read = tokio::time::timeout(DEADLINE, read).await;
+        read.expect("stopped in the background");
+    }
+
+    terminal.write_all(b"go\nhello\n").unwrap();
+    m.seen("POST serial").await;
+    assert!(m.world.lock().unwrap().serial.ends_with(b"re: hello\n"));
+    terminal.write_all(b"\x03").unwrap();
+    m.seen("DELETE lease").await;
 }

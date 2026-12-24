@@ -75,6 +75,14 @@ fn busy_display_format() {
         err.to_string(),
         "busy, held by agent-1 (flash test, expires in 500s)"
     );
+
+    let (mut r, t0) = reg();
+    claim(&mut r, "agent-1", ReadPolicy::Private, 1, t0);
+    let err = r.can_read(B, None, t0 + secs(100)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "busy, held by agent-1 (flash test, private read, expires in 500s)"
+    );
 }
 
 #[test]

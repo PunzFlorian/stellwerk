@@ -2,18 +2,24 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use reqwest::{RequestBuilder, Response, Url};
+use serde::de::DeserializeOwned;
 use stellwerk_proto as proto;
+
+/// Longest [`Client::boards`] waits for the answer.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum Error {
-    /// The daemon answered with an error. Bodies that are not `{code, message, lease?}`
-    /// get the code `http`.
+    /// The daemon answered with an error. An answer that cannot be read as what the
+    /// endpoint returns gets the code `http`.
     Api(proto::ErrorBody),
     /// Nothing accepted the connection on this socket: no daemon, or the wrong path.
     Unreachable(PathBuf),
-    /// The request did not complete: the connection broke mid-request.
+    /// No complete answer: the connection broke or the time ran out. The request may
+    /// have taken effect.
     Http(reqwest::Error),
 }
 
@@ -66,7 +72,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// No request timeout: a flash and a serial long-poll take long.
+    /// Only [`Client::boards`] has a timeout. A flash and a serial long-poll take long, a
+    /// reset or serial write can queue behind a flash, and a claim or renew that timed
+    /// out here could still be granted.
     pub fn new(socket: PathBuf) -> Result<Self> {
         let http = reqwest::Client::builder()
             .unix_socket(socket.clone())
@@ -76,7 +84,7 @@ impl Client {
 
     pub async fn boards(&self) -> Result<Vec<proto::Board>> {
         let url = Url::parse("http://stellwerk/boards").expect("static url");
-        Ok(self.send(self.http.get(url)).await?.json().await?)
+        json(self.send(self.http.get(url).timeout(LIST_TIMEOUT)).await?).await
     }
 
     pub async fn attach(&self, id: &str) -> Result<()> {
@@ -89,13 +97,13 @@ impl Client {
 
     pub async fn claim(&self, id: &str, req: &proto::ClaimRequest) -> Result<proto::ClaimResponse> {
         let r = self.http.post(url(id, "lease")).json(req);
-        Ok(self.send(r).await?.json().await?)
+        json(self.send(r).await?).await
     }
 
     pub async fn renew(&self, id: &str, token: &str, ttl_secs: u64) -> Result<proto::LeaseInfo> {
         let r = self.http.put(url(id, "lease")).bearer_auth(token);
         let r = r.json(&proto::RenewRequest { ttl_secs });
-        Ok(self.send(r).await?.json().await?)
+        json(self.send(r).await?).await
     }
 
     pub async fn release(&self, id: &str, token: &str) -> Result<()> {
@@ -189,6 +197,13 @@ impl Client {
                 ))
             }))
     }
+}
+
+/// Not `Response::json`: its error does not tell a lost connection from a bad body.
+async fn json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+    let body = resp.bytes().await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| generic(format!("unexpected answer from stellwerkd: {e}")))
 }
 
 fn generic(message: String) -> Error {
