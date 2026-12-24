@@ -210,17 +210,26 @@ impl Place {
     /// Get the lease at once, or join the line if the board is busy.
     fn join(&self) -> ApiResult<proto::LineEvent> {
         let mut st = self.sh.lock();
-        match self.claim(&mut st) {
-            Err(e) if e.code == "busy" => {
-                let line = st.lines.entry(self.id.clone()).or_default();
-                line.push_back(self.token.clone());
-                Ok(proto::LineEvent::Waiting {
-                    place: line.len(),
-                    busy: e.into(),
-                })
-            }
-            r => r.map(proto::LineEvent::Granted),
-        }
+        let e = match self.claim(&mut st) {
+            Ok(r) => return Ok(proto::LineEvent::Granted(r)),
+            Err(e) => e,
+        };
+        let lease = st.reg.status(&self.id, Instant::now());
+        let queued = st.lines.get(&self.id).is_some_and(|l| !l.is_empty());
+        let busy = match (e.code, lease.and_then(|s| s.lease)) {
+            ("busy", _) => e,
+            // Connected but not usable right now, for example after a replug: it can
+            // still be leased or have a line.
+            ("held_elsewhere" | "hardware", Some(l)) => LeaseError::Busy(l).into(),
+            ("held_elsewhere" | "hardware", None) if queued => ApiError::line(),
+            _ => return Err(e),
+        };
+        let line = st.lines.entry(self.id.clone()).or_default();
+        line.push_back(self.token.clone());
+        Ok(proto::LineEvent::Waiting {
+            place: line.len(),
+            busy: busy.into(),
+        })
     }
 
     fn claim(&self, st: &mut crate::daemon::State) -> ApiResult<proto::ClaimResponse> {

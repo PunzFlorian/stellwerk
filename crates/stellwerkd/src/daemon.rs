@@ -369,6 +369,12 @@ impl<H: Hw> Discovery<H> {
             if let Some(lease) = st.reg.status(id, Instant::now()).and_then(|s| s.lease) {
                 return Err(stellwerk_core::LeaseError::Busy(lease).into());
             }
+            // Free only until the next in line looks again.
+            if matches!(dev.kind, Kind::Attached { .. })
+                && st.lines.get(id).is_some_and(|l| !l.is_empty())
+            {
+                return Err(ApiError::line());
+            }
             dev.want = false;
             let old = std::mem::replace(
                 &mut dev.kind,

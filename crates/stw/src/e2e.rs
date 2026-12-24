@@ -780,23 +780,33 @@ async fn unplug_keeps_the_line_and_detach_ends_it() {
     let t = turn(&mut first).await.unwrap();
     d.c.renew(B, &t, 60).await.unwrap();
 
-    // A leased board cannot be detached, and a free one goes to the line. So: unplug it,
-    // and let another process hold it when it is back.
-    d.unplug().await;
+    // A detach right after a release does not take the board from the next in line.
     d.c.release(B, &t).await.unwrap();
+    assert_eq!(api(d.c.detach(B).await.unwrap_err()).code, "busy");
+    let t = turn(&mut second).await.unwrap();
+    d.c.renew(B, &t, 60).await.unwrap();
+
+    // Replugged, but another process holds it: a detach ends the wait.
+    d.unplug().await;
     d.fake.world().devices = vec![(B.into(), 3, Behaviour::Held)];
     until(|| async {
         let b = d.board(B).await;
         b.is_some_and(|b| b.state == proto::BoardState::HeldElsewhere)
     })
     .await;
-    still_waiting(&mut second).await;
+    // It is connected and in use, so joining works: under a lease, and behind a line.
+    let mut third = d.wait("third", 60, None, 1).await;
+    d.c.release(B, &t).await.unwrap();
+    let mut fourth = d.wait("fourth", 60, None, 2).await;
+    still_waiting(&mut third).await;
     d.c.detach(B).await.unwrap();
-    let e = turn(&mut second).await.unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.message.as_str()),
-        ("detached", "board is detached, attach it first")
-    );
+    for line in [&mut third, &mut fourth] {
+        let e = turn(line).await.unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("detached", "board is detached, attach it first")
+        );
+    }
 }
 
 #[tokio::test]
