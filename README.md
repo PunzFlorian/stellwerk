@@ -44,11 +44,15 @@ stw release $B --token $T               # free the board for the next claim
 `stw monitor` shows output from the moment it starts. To see the boot log, leave it
 running in a second terminal, then flash or run `stw reset $B --token $T`.
 
+Without `--token`, `stw monitor` claims a free board and releases it on exit. With
+`--token`, it keeps renewing your lease and does not release it. Either way the board
+stays taken while it runs, also in the background (`stw monitor $B > log &`).
+
 `stw discover` prints one line per board: USB serial number, chip, state, lease.
 
 ```
 3C:84:27:00:00:01  esp32s3  attached  -
-3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 593s)
+3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 52s)
 ```
 
 ## Install
@@ -70,13 +74,14 @@ trains off the same track. Here the daemon `stellwerkd` is the signal box. It cl
 each board's USB serial port and JTAG interface, so `esptool`, `probe-rs` or a serial
 monitor can no longer open it. `stw` is a client: it talks to the daemon over a Unix
 socket at `$STELLWERK_SOCKET`, else `stellwerk.sock` in `$TMPDIR` (macOS) or
-`$XDG_RUNTIME_DIR` (Linux).
+`$XDG_RUNTIME_DIR` (Linux). Only the OS user running the daemon can open the socket.
 
 To use a board, you take a lease. A lease has a holder, a purpose and a TTL of at
 most 10 minutes. `stw renew` extends it and never shortens it. `stw release` ends it.
 While a lease is live, every other claim fails with
 `busy, held by <holder> (<purpose>, expires in <n>s)`. Others can still read the
-serial output with `stw monitor <board>`, unless the lease was taken with `--private`.
+serial output with `stw monitor <board>`, unless the lease was taken with `--private`;
+then the message also says `private read`.
 Leases do not survive a daemon restart.
 
 While a flash, a reset or a serial write runs, the lease cannot be released, and it stays
@@ -99,7 +104,8 @@ its start is used up.
 | `stw detach`, `stw attach` | Let go of a free board for other tools, or take it back |
 
 `stw` with no arguments prints every command with its flags. `<board>` is the USB
-serial number from `stw discover`. Durations are `Ns` or `Nm`.
+serial number from `stw discover`. Durations are `Ns` or `Nm`. `stw` exits with 3 if
+someone else holds the board, and with 1 on any other error.
 `stellwerkd --attach manual` claims no board on its own; use `stw attach <board>`.
 
 For agents, `stw mcp` is an MCP server over stdio:
@@ -107,6 +113,10 @@ For agents, `stw mcp` is an MCP server over stdio:
 ```sh
 claude mcp add stellwerk -- stw mcp --holder claude
 ```
+
+Its tools are `list_boards`, `claim_board`, `release_board`, `flash`, `reset`,
+`serial_read` and `serial_write`. The server renews its leases itself, and releases one
+after 10 minutes without a tool call on that board.
 
 ## Troubleshooting
 
