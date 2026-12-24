@@ -33,7 +33,7 @@ const USAGE: &str = "usage:
 
 <board> is the USB serial from `stw discover`. Durations: Ns or Nm, at most 10m.
 claim prints the token. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
-$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if someone else holds the board, 1 on any other error.";
+$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if the board is already leased, 1 on any other error.";
 
 /// Flags that take a value; `--private` is the only switch.
 const VALUE_FLAGS: &[&str] = &[

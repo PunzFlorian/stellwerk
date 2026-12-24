@@ -105,7 +105,7 @@ its start is used up.
 
 `stw` with no arguments prints every command with its flags. `<board>` is the USB
 serial number from `stw discover`. Durations are `Ns` or `Nm`. `stw` exits with 3 if
-someone else holds the board, and with 1 on any other error.
+the board is already leased (`busy`), and with 1 on any other error.
 `stellwerkd --attach manual` claims no board on its own; use `stw attach <board>`.
 
 For agents, `stw mcp` is an MCP server over stdio:
