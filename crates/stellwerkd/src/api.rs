@@ -363,7 +363,7 @@ async fn flash(
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Result<Json<proto::FlashRequest>, JsonRejection>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     let token = required_token(&headers)?;
     let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     for p in [&req.elf, &req.bootloader, &req.partition_table] {
@@ -380,12 +380,16 @@ async fn flash(
         partition_table: req.partition_table,
         app_partition: req.app_partition,
     };
-    command(&sh, &id, token, Op::Flash(image)).await
+    Ok(match command(&sh, &id, token, Op::Flash(image)).await? {
+        Some(note) => Json(proto::FlashResponse { note }).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn reset(State(sh): Sh, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<StatusCode> {
     let token = required_token(&headers)?;
-    command(&sh, &id, token, Op::Reset).await
+    command(&sh, &id, token, Op::Reset).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn write_serial(
@@ -395,12 +399,13 @@ async fn write_serial(
     body: Bytes,
 ) -> ApiResult<StatusCode> {
     let token = required_token(&headers)?;
-    command(&sh, &id, token, Op::Write(body.to_vec())).await
+    command(&sh, &id, token, Op::Write(body.to_vec())).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Queue `op` on the board's thread and wait for it. The thread checks the lease when
-/// the command starts.
-async fn command(sh: &Shared, id: &str, token: Token, op: Op) -> ApiResult<StatusCode> {
+/// the command starts. Returns a note for the caller, if there is one.
+async fn command(sh: &Shared, id: &str, token: Token, op: Op) -> ApiResult<Option<String>> {
     let inbox = {
         let st = sh.lock();
         let cmd = st.boards.get(id).and_then(|e| e.cmd.clone());
@@ -411,8 +416,7 @@ async fn command(sh: &Shared, id: &str, token: Token, op: Op) -> ApiResult<Statu
         .send(Msg::Cmd(Cmd { op, token, reply }))
         .map_err(|_| ApiError::hardware("board is being re-attached, retry"))?;
     rx.await
-        .map_err(|_| ApiError::hardware("board is being re-attached, retry"))??;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(|_| ApiError::hardware("board is being re-attached, retry"))?
 }
 
 #[derive(Deserialize)]

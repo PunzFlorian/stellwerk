@@ -128,6 +128,13 @@ pub struct FlashRequest {
     pub app_partition: String,
 }
 
+/// The answer to a flash that the caller should know something about; without a note the
+/// answer is empty (204).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashResponse {
+    pub note: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     /// Stable machine-readable code, for example `busy` or `not_held`.

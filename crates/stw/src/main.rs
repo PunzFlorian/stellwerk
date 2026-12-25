@@ -128,7 +128,9 @@ async fn run(args: Vec<String>) -> Result<()> {
             };
             let token = a.need("token")?;
             a.done()?;
-            c.flash(id, &token, &req).await?
+            if let Some(note) = c.flash(id, &token, &req).await? {
+                eprintln!("stw: {note}");
+            }
         }
         ["reset", id] => {
             let token = a.need("token")?;

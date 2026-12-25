@@ -483,6 +483,33 @@ async fn mcp_against_daemon() {
 }
 
 #[tokio::test]
+async fn mcp_flash_returns_the_note_or_the_refusal() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let mut m = McpClient::start(d.c.clone(), mcp::IDLE).await;
+    m.call("claim_board", json!({"board": B, "purpose": "ota"}))
+        .await
+        .unwrap();
+    let mut flash = json!(image());
+    flash["board"] = B.into();
+
+    for note in ["otadata selected ota_1; cleared it", "warning: otadata"] {
+        d.fake.world().flash_note = Some(note.into());
+        let r = m.call("flash", flash.clone()).await.unwrap();
+        assert_eq!(r, json!({"serial_since": 0, "note": note}));
+    }
+    let r = m.call("flash", flash.clone()).await.unwrap();
+    assert_eq!(r, json!({"serial_since": 0}));
+
+    d.fake.world().refuse_flash = Some("ota_1 would start".into());
+    let e = m.call("flash", flash).await.unwrap_err();
+    let message = "nothing written, board restarted: ota_1 would start";
+    assert_eq!(e, json!({"code": "would_not_start", "message": message}));
+    // The lease goes on.
+    m.call("reset", json!({"board": B})).await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_reports_an_idle_lease_lost() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_attached(B).await;

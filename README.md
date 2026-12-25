@@ -101,6 +101,13 @@ renewed it. Ctrl-C on `stw flash` ends only the client: a flash that has started
 its end. A serial write stops when its client disconnects, or when the lease time left at
 its start is used up.
 
+`stw flash` makes sure that the bootloader starts the app it wrote. After an over-the-air
+update, `otadata` can select another OTA slot. If the bootloader starts the app's partition
+without `otadata` (`factory`, or `ota_0` if there is no factory partition), `stw flash` clears
+`otadata` and says so. If not, it refuses the flash. It goes by the partition table you flash,
+not by the one on the board. If the flash is interrupted, the board may start another old app,
+or none; flash again.
+
 ## Commands
 
 | Command | What it does |
@@ -156,6 +163,14 @@ kilobytes may still reach the firmware once it reads again, even after a reset.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
+
+`nothing written, board restarted: the bootloader would start <x>, not the new app in <y>.`:
+flash the partition it names, or let the firmware switch to `<y>`. It says `may start` if
+`<y>` is an update that the firmware has not confirmed yet.
+
+`warning: otadata is not in the ESP-IDF format; left as it is, <x> should start`: the flash
+worked. The bootloader ignores such content; if the board starts something else, erase
+that partition.
 
 `an operation (flash, reset or serial write) is still running on this board, release it when that ends`:
 the lease stays as it was. Run `stw release` again once the operation has ended.

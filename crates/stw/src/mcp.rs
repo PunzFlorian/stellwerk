@@ -313,7 +313,9 @@ impl Server {
     }
 
     /// Flash an ESP-IDF build to a claimed board and reset it. Read the new output
-    /// with serial_read from the returned serial_since.
+    /// with serial_read from the returned serial_since. `note`, if there is one, says
+    /// what happened to the board's choice of OTA slot. Refused with code
+    /// `would_not_start`, with nothing written, if the bootloader would start another app.
     #[tool(annotations(destructive_hint = true))]
     async fn flash(&self, Parameters(a): Parameters<Flash>) -> ToolResult {
         for p in [&a.elf, &a.bootloader, &a.partition_table] {
@@ -336,8 +338,12 @@ impl Server {
             partition_table: a.partition_table,
             app_partition: a.app_partition,
         };
-        self.c.flash(&a.board, &t, &req).await.map_err(api)?;
-        ok(json!({"serial_since": since}))
+        let note = self.c.flash(&a.board, &t, &req).await.map_err(api)?;
+        let mut r = json!({"serial_since": since});
+        if let Some(note) = note {
+            r["note"] = note.into();
+        }
+        ok(r)
     }
 
     /// Reset a claimed board. Read its boot output with serial_read from the returned

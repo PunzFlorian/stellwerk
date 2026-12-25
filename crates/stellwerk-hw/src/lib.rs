@@ -3,17 +3,21 @@
 //! ESP32-S3 with built-in USB-Serial-JTAG only. The daemon reaches the hardware through
 //! [`scan`] and [`Esp32Board::attach`].
 
+mod otadata;
+
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
-use probe_rs::flashing::{self, DownloadOptions, ImageLoader};
+use probe_rs::flashing::{
+    self, DownloadOptions, FlashAlgorithm, FlashLoader, FlashProgress, Flasher,
+};
 use probe_rs::probe::{JtagAccess, Probe};
-use probe_rs::{Permissions, Session};
+use probe_rs::{MemoryInterface, Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use probe_rs_espressif::image_format::IdfLoader;
 use serialport::{ClearBuffer, SerialPort, SerialPortType, TTYPort};
@@ -36,6 +40,15 @@ pub struct IdfImage {
     pub bootloader: PathBuf,
     pub partition_table: PathBuf,
     pub app_partition: String,
+}
+
+/// How a flash ended that did not fail.
+#[derive(Debug, PartialEq)]
+pub enum Flashed {
+    /// The image is written and the board reset. Carries what the caller should know.
+    Done(Option<String>),
+    /// Nothing was written, as the new app would not start; the board was reset.
+    Refused(String),
 }
 
 /// One ESP32 board, held exclusively: the JTAG interface through a nusb claim kept for
@@ -211,16 +224,96 @@ impl Esp32Board {
     /// Check the files of `image` without touching the board. Like espflash, it panics on
     /// some broken files.
     pub fn check_image(&self, image: &IdfImage) -> Result<()> {
-        check_image(&self.chip, image)
+        check_image(&self.chip, image).map(drop)
     }
 
-    /// Write `image` and reset. Touches only the sectors the image covers.
-    pub fn flash(&mut self, image: &IdfImage) -> Result<()> {
-        self.with_session(|s| {
-            download(s, &image.elf, loader(image))?;
-            Ok(s.core(0)?.reset()?)
-        })
+    /// Write `image` and reset, if the bootloader will then start it. Touches only the
+    /// sectors the image covers and, if it selects another app, the one of `otadata`.
+    pub fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
+        let table = check_image(&self.chip, image)?;
+        self.with_session(|s| flash(s, &table, image))
     }
+}
+
+/// The steps of a flash that touch the chip, so tests can run without one.
+trait Chip {
+    fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]>;
+    /// Write `image`, and clear the `otadata` at `clear` with it.
+    fn write(&mut self, image: &IdfImage, clear: Option<u32>) -> Result<()>;
+    fn reset(&mut self) -> Result<()>;
+}
+
+/// Write `image` with the partition table `table`. That table counts, not the one on the
+/// board: it is the one the bootloader finds afterwards.
+fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed> {
+    use otadata::Plan;
+    let at = otadata::find(table);
+    let entries = match at {
+        Some(at) => chip.read_otadata(at)?,
+        None => otadata::EMPTY,
+    };
+    let (clear, note) = match otadata::plan(table, &image.app_partition, &entries)? {
+        Plan::Write => (None, None),
+        Plan::Warn(note) => (None, Some(note)),
+        Plan::Clear(note) => (at, Some(note)),
+        Plan::Refuse(why) => {
+            // Reading stopped the app.
+            chip.reset()?;
+            return Ok(Flashed::Refused(why));
+        }
+    };
+    chip.write(image, clear)?;
+    chip.reset()?;
+    Ok(Flashed::Done(note))
+}
+
+impl Chip for Session {
+    /// probe-rs keeps its flash read to itself, so this calls the flash algorithm's read
+    /// function as a vendor function.
+    fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]> {
+        const READ: &str = "ReadFlash";
+        let target = self.target();
+        let mut raw = target.flash_algorithms[0].clone();
+        let read = raw.pc_read.ok_or("the flash algorithm cannot read")?;
+        raw.vendor_functions.insert(READ.into(), read);
+        let core = &target.cores[0].name;
+        let algorithm = FlashAlgorithm::assemble_from_raw_with_core(&raw, core, target)?;
+        let buffer = algorithm.page_buffers[0];
+        let mut flasher = Flasher::new(target, 0, &raw)?;
+
+        let mut entries = otadata::EMPTY;
+        let len = entries[0].len() as u64;
+        let codes = flasher.run_verify(self, &mut FlashProgress::empty(), |f, _| {
+            let mut read = |i: u64| {
+                let from = u64::from(at) + i * u64::from(otadata::SECTOR);
+                f.call_vendor_function(READ, [Some(from), Some(len), Some(buffer + i * len), None])
+            };
+            Ok([read(0)?, read(1)?])
+        })?;
+        if codes != [0, 0] {
+            return Err(format!("reading otadata failed: {codes:?}").into());
+        }
+        self.core(0)?.read(buffer, entries.as_flattened_mut())?;
+        Ok(entries)
+    }
+
+    fn write(&mut self, image: &IdfImage, clear: Option<u32>) -> Result<()> {
+        let mut staged = flashing::build_loader(self, &image.elf, loader(image), None)?;
+        if let Some(at) = clear {
+            clear_otadata(&mut staged, at)?;
+        }
+        Ok(staged.commit(self, options())?)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        Ok(self.core(0)?.reset()?)
+    }
+}
+
+/// With the image, not after it: `otadata` is usually in the first 64 KiB, and this way
+/// they are erased only once.
+fn clear_otadata(staged: &mut FlashLoader, at: u32) -> Result<()> {
+    Ok(staged.add_data(at.into(), &[0xff; otadata::SIZE])?)
 }
 
 fn loader(image: &IdfImage) -> IdfLoader {
@@ -232,12 +325,15 @@ fn loader(image: &IdfImage) -> IdfLoader {
     }
 }
 
-fn check_image(chip: &str, image: &IdfImage) -> Result<()> {
+/// Returns the partition table in its binary form.
+fn check_image(chip: &str, image: &IdfImage) -> Result<Vec<u8>> {
     // espflash does not name the file it cannot read.
     for p in [&image.elf, &image.bootloader, &image.partition_table] {
         std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    loader(image).check(chip, &std::fs::read(&image.elf)?)
+    let table = loader(image).check(chip, &std::fs::read(&image.elf)?)?;
+    otadata::app(&table, &image.app_partition)?;
+    Ok(table)
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -332,15 +428,13 @@ fn write_within(
     }
 }
 
-/// Every flash goes through here. The esp32s3 flash algorithm erases 64 KiB sectors, so
+/// Every flash uses these. The esp32s3 flash algorithm erases 64 KiB sectors, so
 /// a write at 0x0 erases 0x0-0xffff, which holds NVS (0x9000) and phy_init. Without
 /// `keep_unwritten_bytes` those are wiped; this erased a team board's settings once.
-fn download(s: &mut Session, path: &Path, loader: impl ImageLoader) -> Result<()> {
+fn options() -> DownloadOptions<'static> {
     let mut options = DownloadOptions::default();
     options.keep_unwritten_bytes = true;
-    Ok(flashing::download_file_with_options(
-        s, path, loader, options,
-    )?)
+    options
 }
 
 #[cfg(test)]
@@ -496,7 +590,17 @@ mod tests {
             std::panic::catch_unwind(|| check_image("esp32s3", &image).map_err(|e| e.to_string()))
                 .unwrap_or_else(|_| Err("panicked".into()))
         };
-        assert_eq!(check(good()), Ok(()));
+        let table = check(good()).unwrap();
+        assert_eq!(otadata::app(&table, "factory").unwrap(), 0);
+        let nvs = IdfImage {
+            partition_table: file(
+                "data.csv",
+                b"x,data,nvs,0x9000,0x7000,\nfactory,app,factory,0x10000,0x700000,\n",
+            ),
+            app_partition: "x".into(),
+            ..good()
+        };
+        assert_eq!(check(nvs).unwrap_err(), "x is not an app partition");
 
         let missing = dir.join("missing.bin");
         let bad = [
@@ -543,6 +647,88 @@ mod tests {
             assert!(check(image).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records the steps of a flash.
+    struct Log([otadata::Entry; 2], Vec<String>);
+
+    impl Chip for Log {
+        fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]> {
+            self.1.push(format!("read {at:#x}"));
+            Ok(self.0)
+        }
+        fn write(&mut self, _: &IdfImage, clear: Option<u32>) -> Result<()> {
+            self.1.push(format!("write, clear {clear:x?}"));
+            Ok(())
+        }
+        fn reset(&mut self) -> Result<()> {
+            self.1.push("reset".into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flash_steps() {
+        use otadata::tests::{entry, table, two_slots};
+        let run = |table: &[u8], target: &str, entries| {
+            let image = IdfImage {
+                elf: "/fw/app.elf".into(),
+                bootloader: "/fw/boot.bin".into(),
+                partition_table: "/fw/table.csv".into(),
+                app_partition: target.into(),
+            };
+            let mut chip = Log(entries, vec![]);
+            let r = flash(&mut chip, table, &image).unwrap();
+            (r, chip.1.join("; "))
+        };
+        let ota_1 = [otadata::EMPTY[0], entry(2, 2)];
+
+        let (r, log) = run(&two_slots(), "ota_1", ota_1);
+        assert_eq!(r, Flashed::Done(None));
+        assert_eq!(log, "read 0xd000; write, clear None; reset");
+
+        let (r, log) = run(&two_slots(), "ota_0", ota_1);
+        assert!(matches!(r, Flashed::Done(Some(n)) if n.contains("cleared")));
+        assert_eq!(log, "read 0xd000; write, clear Some(d000); reset");
+
+        let (r, log) = run(&two_slots(), "ota_0", [[0x5a; 32]; 2]);
+        assert!(matches!(r, Flashed::Done(Some(n)) if n.starts_with("warning: ")));
+        assert_eq!(log, "read 0xd000; write, clear None; reset");
+
+        // Refused: nothing is written, and the old app runs again.
+        let (r, log) = run(&two_slots(), "ota_1", otadata::EMPTY);
+        assert!(matches!(r, Flashed::Refused(_)));
+        assert_eq!(log, "read 0xd000; reset");
+
+        // Without otadata there is nothing to read.
+        let plain = table(&[(0, 0, 0x10000, "factory"), (0, 0x10, 0x110000, "ota_0")]);
+        let (r, log) = run(&plain, "factory", ota_1);
+        assert_eq!(
+            (r, &*log),
+            (Flashed::Done(None), "write, clear None; reset")
+        );
+        let (r, log) = run(&plain, "ota_0", ota_1);
+        assert!(matches!(r, Flashed::Refused(_)));
+        assert_eq!(log, "reset");
+    }
+
+    /// Clearing writes otadata and nothing around it; probe-rs puts the rest of the erased
+    /// sector back, NVS included.
+    #[test]
+    fn clearing_leaves_nvs_alone() {
+        probe_rs_espressif::register_plugin();
+        let registry = probe_rs::config::Registry::from_builtin_families();
+        let target = registry.get_target_by_name("esp32s3").unwrap();
+        let mut staged = target.flash_loader();
+        // The partition table and an app around NVS (0x9000) and otadata.
+        staged.add_data(0x8000, &[1; 0xc00]).unwrap();
+        staged.add_data(0x10000, &[2; 64]).unwrap();
+        clear_otadata(&mut staged, 0xd000).unwrap();
+        let data = &staged.flash_builder().data;
+        let ranges: Vec<_> = data.iter().map(|(a, d)| (*a, d.len())).collect();
+        assert_eq!(ranges, [(0x8000, 0xc00), (0xd000, 0x2000), (0x10000, 64)]);
+        assert!(data[&0xd000].iter().all(|b| *b == 0xff));
+        assert!(options().keep_unwritten_bytes);
     }
 
     #[test]

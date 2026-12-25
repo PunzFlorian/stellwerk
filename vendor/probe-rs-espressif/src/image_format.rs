@@ -62,14 +62,15 @@ pub struct IdfLoader {
 
 impl IdfLoader {
     /// Stellwerk addition: build the image for `chip` without a board and discard it, to
-    /// find bad files before a board is touched. The flash size is unknown here, so a
+    /// find bad files before a board is touched. Returns the partition table as it would
+    /// be written. The flash size is unknown here, so a
     /// partition table too large for the real flash passes. Panics where espflash does,
     /// for example on a truncated bootloader.
     pub fn check(
         &self,
         chip: &str,
         elf: &Vec<u8>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         check_idf_bootloader(elf).map_err(|e| e.to_string())?;
         if let Some(name) = espflash::image_format::Metadata::from_bytes(Some(elf)).chip_name()
             && name != chip
@@ -83,17 +84,17 @@ impl IdfLoader {
         settings.freq = self.flash_frequency;
         settings.mode = self.flash_mode;
         let flash_data = FlashData::new(settings, 0, None, chip, chip.default_xtal_frequency());
-        IdfBootloaderFormat::new(
+        let image = IdfBootloaderFormat::new(
             elf,
             &flash_data,
             self.partition_table.as_deref(),
             self.bootloader.as_deref(),
             None,
             self.target_app_partition.as_deref(),
-        )?
-        .flash_segments()
-        .for_each(drop);
-        Ok(())
+        )?;
+        let table = image.partition_table().to_bin()?;
+        image.flash_segments().for_each(drop);
+        Ok(table)
     }
 }
 

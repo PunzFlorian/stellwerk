@@ -18,7 +18,7 @@ use stellwerk_proto::BoardState;
 use tokio::sync::{oneshot, watch};
 
 use crate::error::ApiError;
-use crate::hw::{AttachError, Board, Hw, IdfImage};
+use crate::hw::{AttachError, Board, Flashed, Hw, IdfImage};
 use crate::ring::Ring;
 
 /// A flash needs at least this much lease left when it starts.
@@ -123,7 +123,8 @@ pub enum Msg {
 pub struct Cmd {
     pub op: Op,
     pub token: Token,
-    pub reply: Reply,
+    /// Ok: a note for the caller, if there is one.
+    pub reply: oneshot::Sender<Result<Option<String>, ApiError>>,
 }
 
 pub enum Op {
@@ -597,16 +598,22 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     // could hold the board past the lease for as long as it likes.
     let stop = || cmd.reply.is_closed() || Instant::now() >= expires_at;
     // Outer error: the hardware failed. Inner: refused, the board is fine.
-    let result: Result<Result<(), ApiError>, String> = match &cmd.op {
-        Op::Flash(image) => {
-            caught(|| board.flash(image).map(Ok)).map_err(|e| format!("flash state unknown: {e}"))
+    let result: Result<Result<Option<String>, ApiError>, String> = match &cmd.op {
+        Op::Flash(image) => caught(|| {
+            board.flash(image).map(|f| match f {
+                Flashed::Done(note) => Ok(note),
+                Flashed::Refused(why) => Err(ApiError::would_not_start(&why)),
+            })
+        })
+        .map_err(|e| format!("flash state unknown: {e}")),
+        Op::Reset => {
+            caught(|| board.reset().map(|()| Ok(None))).map_err(|e| format!("reset failed: {e}"))
         }
-        Op::Reset => caught(|| board.reset().map(Ok)).map_err(|e| format!("reset failed: {e}")),
         Op::Write(data) => caught(|| match board.write(data, &stop) {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 Ok(Err(ApiError::write_timeout()))
             }
-            r => r.map(Ok),
+            r => r.map(|()| Ok(None)),
         })
         .map_err(|e| format!("serial write failed: {e}")),
     };
