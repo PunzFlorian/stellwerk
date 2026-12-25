@@ -51,8 +51,9 @@ partitions = "partitions.csv"
 
 `stw flash` looks for it in the directory of the ELF and upward, up to the root of the Git
 repository, and says which file it used. The flags win over the file. If your target directory
-is outside the project, the file is not found; pass the flags. Without `--app-partition`, the
-app goes to `factory`, or to `ota_0` if there is no factory partition.
+is outside the project, the file is not found; pass the flags. A file that belongs to another
+user (except root) is refused. Without `--app-partition`, the app goes to `factory`, or to
+`ota_0` if there is no factory partition.
 
 `stw monitor` shows output from the moment it starts. To see the boot log, leave it
 running in a second terminal, then flash or run `stw reset $B --token $T`.

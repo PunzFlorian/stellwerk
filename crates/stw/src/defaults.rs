@@ -1,6 +1,7 @@
 //! Project defaults for a flash, from `stellwerk.toml`.
 
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -36,7 +37,9 @@ impl Image {
                     (None, _) => names[0].into(),
                     _ => names[1].into(),
                 };
-                let (file, d) = find(&self.elf, &missing)?;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let user = unsafe { libc::geteuid() };
+                let (file, d) = find(&self.elf, &missing, user)?;
                 let or = |given: Option<PathBuf>, default, key, name| match given {
                     Some(path) => Ok(path),
                     None => resolve(&file, default, key, name),
@@ -68,8 +71,9 @@ fn resolve(file: &Path, path: Option<PathBuf>, key: &str, name: &str) -> Result<
 }
 
 /// The first `stellwerk.toml` from the directory of `elf` upward, not past a directory with
-/// a `.git`, which is a file in a linked worktree or a submodule.
-fn find(elf: &Path, missing: &str) -> Result<(PathBuf, Defaults), String> {
+/// a `.git`, which is a file in a linked worktree or a submodule. It has to belong to `user`
+/// or root: in a shared directory such as `/tmp`, anyone could put one.
+fn find(elf: &Path, missing: &str, user: u32) -> Result<(PathBuf, Defaults), String> {
     let dir = search_dir(elf).map_err(|e| format!("{}: {e}", elf.display()))?;
     let mut last = &*dir;
     for d in dir.ancestors() {
@@ -77,6 +81,13 @@ fn find(elf: &Path, missing: &str) -> Result<(PathBuf, Defaults), String> {
         let file = d.join(NAME);
         match std::fs::read_to_string(&file) {
             Ok(text) => {
+                // Of a symlink, its own owner counts: paths are relative to where it is.
+                let owner = file.symlink_metadata().map(|m| m.uid());
+                let owner = owner.map_err(|e| format!("{}: {e}", file.display()))?;
+                if ![user, 0].contains(&owner) {
+                    let file = file.display();
+                    return Err(format!("{file} belongs to another user; pass {missing}"));
+                }
                 let defaults = toml::from_str(&text)
                     .map_err(|e| format!("{}: {}", file.display(), e.to_string().trim_end()))?;
                 return Ok((file, defaults));
@@ -138,7 +149,11 @@ mod tests {
 
         /// The `stellwerk.toml` for the ELF `elf`, or the error.
         fn find(&self, elf: &str) -> Result<PathBuf, String> {
-            find(&self.0.join(elf), "--bootloader").map(|(file, _)| file)
+            self.find_as(elf, self.0.metadata().unwrap().uid())
+        }
+
+        fn find_as(&self, elf: &str, user: u32) -> Result<PathBuf, String> {
+            find(&self.0.join(elf), "--bootloader", user).map(|(file, _)| file)
         }
     }
 
@@ -188,6 +203,28 @@ mod tests {
             let own = d.file(&format!("{repo}/stellwerk.toml"), "");
             assert_eq!(d.find(&format!("{repo}/target/a.elf")).unwrap(), own);
         }
+    }
+
+    #[test]
+    fn a_file_of_another_user_is_refused() {
+        let d = Dir::new("owner");
+        let file = d.file(NAME, "");
+        let me = file.metadata().unwrap().uid();
+        if me == 0 {
+            return; // Files of root are for everyone.
+        }
+        assert_eq!(d.find_as("a.elf", me).unwrap(), file);
+        let want = format!(
+            "{} belongs to another user; pass --bootloader",
+            file.display()
+        );
+        assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
+
+        // A link to a file of root, which alone would be accepted.
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert_eq!(d.find_as("a.elf", me).unwrap(), file);
+        assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
     }
 
     #[test]
