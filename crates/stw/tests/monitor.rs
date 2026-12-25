@@ -29,6 +29,8 @@ struct World {
     log: Vec<String>,
     /// This request is never answered.
     stall: &'static str,
+    /// Claims get `busy` without a lease: the board is free, but others wait in line.
+    line: bool,
     /// How many releases are still refused.
     refuse: u32,
     /// The board's output so far.
@@ -53,6 +55,14 @@ async fn handle(world: Arc<Mutex<World>>, method: Method, uri: Uri, body: Bytes)
         expires_in_secs: 60,
     };
     match request.as_str() {
+        "POST lease" if world.lock().unwrap().line => {
+            let e = proto::ErrorBody {
+                code: "busy".into(),
+                message: "busy, others are waiting".into(),
+                lease: None,
+            };
+            (StatusCode::CONFLICT, Json(e)).into_response()
+        }
         "POST lease" => {
             let token = "00".repeat(16);
             Json(proto::ClaimResponse { token, lease }).into_response()
@@ -220,6 +230,18 @@ async fn signals_end_a_pending_claim() {
         m.seen("POST lease").await;
         assert_eq!(m.stop(signal).await, "");
     }
+}
+
+#[tokio::test]
+async fn free_board_with_a_line_is_tailed_read_only() {
+    let world = World {
+        line: true,
+        ..World::default()
+    };
+    let mut m = start(world, "").await;
+    m.seen("GET serial").await;
+    let want = "stw: busy, others are waiting; tailing read-only\n";
+    assert_eq!(m.stop("-TERM").await, want);
 }
 
 #[tokio::test]

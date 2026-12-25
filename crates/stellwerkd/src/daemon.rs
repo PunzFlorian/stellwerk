@@ -6,7 +6,7 @@
 //! sit behind one std Mutex; `Instant::now()` is read only while holding it.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,6 +54,11 @@ pub struct State {
     pub boards: BTreeMap<String, Entry>,
     /// Serial output per board id. Kept across re-attach so offsets stay monotonic.
     pub rings: HashMap<String, Ring>,
+    /// Clients waiting for a board, next one first, by board id. Each is named by the
+    /// token its lease will have.
+    pub lines: HashMap<String, VecDeque<Token>>,
+    /// Leases granted to a waiting client that has not renewed yet, by board id.
+    pub unconfirmed: HashMap<String, Token>,
 }
 
 pub struct Entry {
@@ -363,6 +368,12 @@ impl<H: Hw> Discovery<H> {
             let mut st = self.shared.lock();
             if let Some(lease) = st.reg.status(id, Instant::now()).and_then(|s| s.lease) {
                 return Err(stellwerk_core::LeaseError::Busy(lease).into());
+            }
+            // Free only until the next in line looks again.
+            if matches!(dev.kind, Kind::Attached { .. })
+                && st.lines.get(id).is_some_and(|l| !l.is_empty())
+            {
+                return Err(ApiError::line());
             }
             dev.want = false;
             let old = std::mem::replace(

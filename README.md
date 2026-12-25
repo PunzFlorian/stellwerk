@@ -16,8 +16,9 @@ boards. A daemon holds the boards, and everyone works with them through it:
 - **Work in parallel** on several boards, each with its own lease
 - **Connect agents** over MCP with `stw mcp`
 
-While someone holds a board, every other claim gets `busy, held by <holder>`. Two agents
-flashing the same board no longer overwrite each other silently.
+While someone holds a board, every other claim gets `busy, held by <holder>`, or waits in
+line with `stw claim --wait`. Two agents flashing the same board no longer overwrite each
+other silently.
 
 <p align="center">
   <img src="assets/stellwerk.gif" width="800" alt="Client 1 claims board 1 through stellwerkd and flashes it. Client 2 also tries to claim it and gets: busy, held by client 1. After client 1 releases the board, client 2 claims it. A second board joins, and both clients flash in parallel.">
@@ -47,6 +48,10 @@ running in a second terminal, then flash or run `stw reset $B --token $T`.
 Without `--token`, `stw monitor` claims a free board and releases it on exit. With
 `--token`, it keeps renewing your lease and does not release it. Either way the board
 stays taken while it runs, also in the background (`stw monitor $B > log &`).
+
+If the board is busy, `stw claim $B --wait` waits in line until it has the lease, and
+`--wait 10m` gives up after 10 minutes. stdout has only the token, so
+`T=$(stw claim $B --wait) && stw flash $B --token $T ...` works.
 
 `stw discover` prints one line per board: USB serial number, chip, state, lease.
 
@@ -84,6 +89,12 @@ serial output with `stw monitor <board>`, unless the lease was taken with `--pri
 then the message also says `private read`.
 Leases do not survive a daemon restart.
 
+With `stw claim --wait`, clients get a busy board in the order they asked for it. While
+someone waits, a claim without `--wait` gets `busy`, even if the board is free for a moment.
+Ctrl-C leaves the line. If the board is unplugged, the line stays; if it is detached or the
+daemon stops, the wait ends with an error. If the client is gone when its turn comes, the
+daemon releases the board again at once.
+
 While a flash, a reset or a serial write runs, the lease cannot be released, and it stays
 live even if its time runs out. It then ends together with the operation, unless you
 renewed it. Ctrl-C on `stw flash` ends only the client: a flash that has started runs to
@@ -95,7 +106,7 @@ its start is used up.
 | Command | What it does |
 |---|---|
 | `stw discover` | List boards, their state and their lease |
-| `stw claim` | Take a lease and print its token |
+| `stw claim` | Take a lease and print its token; `--wait` waits in line for a busy board |
 | `stw renew` | Extend a lease |
 | `stw release` | End a lease |
 | `stw flash` | Flash an ESP-IDF build: bootloader, partition table, app; then reset |
@@ -105,7 +116,8 @@ its start is used up.
 
 `stw` with no arguments prints every command with its flags. `<board>` is the USB
 serial number from `stw discover`. Durations are `Ns` or `Nm`. `stw` exits with 3 if
-the board is already leased (`busy`), and with 1 on any other error.
+the board is `busy`, also when the time limit of `--wait` is reached, and with 1 on any
+other error.
 `stellwerkd --attach manual` claims no board on its own; use `stw attach <board>`.
 
 For agents, `stw mcp` is an MCP server over stdio:
