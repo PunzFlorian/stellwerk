@@ -390,10 +390,13 @@ pub(crate) struct McpClient {
 
 impl McpClient {
     pub(crate) async fn start(c: Client, idle: Duration) -> Self {
+        Self::serve(mcp::Server::new(c, "me", idle)).await
+    }
+
+    pub(crate) async fn serve(s: mcp::Server) -> Self {
         // One pipe per direction, so dropping `tx` is EOF on the server's stdin.
         let (tx, stdin) = tokio::io::duplex(1 << 16);
         let (stdout, rx) = tokio::io::duplex(1 << 16);
-        let s = mcp::Server::new(c, "me", idle);
         let server = tokio::spawn(async move {
             let service = s.clone().serve((stdin, stdout)).await.unwrap();
             service.waiting().await.unwrap();

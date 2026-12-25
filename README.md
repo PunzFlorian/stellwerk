@@ -107,6 +107,7 @@ its start is used up.
 |---|---|
 | `stw discover` | List boards, their state and their lease |
 | `stw claim` | Take a lease and print its token; `--wait` waits in line for a busy board |
+| `stw wait` | Wait until an agent that waits over MCP has its board; for its background shell |
 | `stw renew` | Extend a lease |
 | `stw release` | End a lease |
 | `stw flash` | Flash an ESP-IDF build: bootloader, partition table, app; then reset |
@@ -129,6 +130,13 @@ claude mcp add stellwerk -- stw mcp --holder claude
 Its tools are `list_boards`, `claim_board`, `release_board`, `flash`, `reset`,
 `serial_read` and `serial_write`. The server renews its leases itself, and releases one
 after 10 minutes without a tool call on that board.
+
+`claim_board` with `wait` puts the agent in line for a busy board without blocking it. The
+answer has the place in line and a `stw wait` command to run in the background. The command
+ends with exit code 0 when it is the agent's turn, and with 1 if the turn has passed or the
+place is gone. The board is then held for the agent for 2 minutes: it calls `claim_board`
+again to take it, or `release_board` to give it up. `stw wait` only reports, it takes no
+lease. When the MCP session ends, its places in line are gone.
 
 ## Troubleshooting
 

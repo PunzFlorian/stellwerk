@@ -276,6 +276,12 @@ impl Registry {
         }
     }
 
+    /// The live lease matching `token`, also while the board is unplugged.
+    pub fn held(&self, id: &str, token: &Token, now: Instant) -> Option<LeaseInfo> {
+        let lease = self.slots.get(id)?.live(now)?;
+        (&lease.token == token).then(|| lease.info(now))
+    }
+
     /// Gate for reading serial output: open unless a live Private lease is held by
     /// someone else. Then a token that does not match is `NotHeld`, no token is `Busy`.
     pub fn can_read(

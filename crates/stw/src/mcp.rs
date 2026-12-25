@@ -3,9 +3,13 @@
 //! Lease tokens stay in this process. A lease is renewed in the background while the
 //! agent uses its board, and released on release_board, after [`IDLE`] without a tool
 //! call on the board, and when the server stops (stdin EOF, SIGTERM, Ctrl-C).
+//!
+//! An agent waits for a busy board without being blocked: this process keeps its place in
+//! line through an open connection. The daemon then grants a lease of [`TURN_SECS`], which
+//! nothing renews until the agent calls claim_board, so an unused turn ends by itself.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,16 +18,20 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
-use stellwerk_proto::{ClaimRequest, ErrorBody, FlashRequest, ReadPolicy};
+use stellwerk_proto::{ClaimRequest, ErrorBody, FlashRequest, LineEvent, ReadPolicy, WaitState};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::client::{self, Client};
+use crate::client::{self, Client, Line};
 use crate::lease;
 
 /// A lease is released after this long without a tool call naming its board.
 pub const IDLE: Duration = Duration::from_secs(600);
+/// How long a board is held for an agent whose turn has come.
+const TURN_SECS: u64 = 120;
+/// Longest claim_board waits for an event the daemon has already sent.
+const EVENT: Duration = Duration::from_secs(5);
 /// TTL set before a flash: the daemon wants at least 60 s left when one starts.
 const FLASH_TTL_SECS: u64 = 120;
 const WAIT_MS: u64 = 5_000;
@@ -40,6 +48,14 @@ struct Held {
     token: String,
     used: Instant,
     renewer: AbortHandle,
+    /// If the agent waited for this lease: kept open, so `stw wait` still finds the wait.
+    _line: Option<Line>,
+}
+
+/// A place in line, or a turn the agent has not taken yet. Dropping it gives up either.
+struct Waiting {
+    id: String,
+    line: Line,
 }
 
 #[derive(Default)]
@@ -54,10 +70,12 @@ pub struct Server {
     c: Client,
     holder: String,
     idle: Duration,
+    pub turn_secs: u64,
     leases: Arc<Mutex<Leases>>,
-    /// Held across claim_board and release_board, so tool calls sent at the same time
-    /// do not find this server's own lease busy.
-    claiming: Arc<tokio::sync::Mutex<()>>,
+    /// The boards the agent waits for. Locked across claim_board and release_board, so
+    /// tool calls sent at the same time do not find this server's own lease busy; not
+    /// locked while in line.
+    claiming: Arc<tokio::sync::Mutex<HashMap<String, Waiting>>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -75,6 +93,9 @@ struct Claim {
     /// Only this server may read the board's serial output. Default false.
     #[serde(default)]
     private: bool,
+    /// If the board is busy, wait in line for it. Default false.
+    #[serde(default)]
+    wait: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -121,6 +142,7 @@ impl Server {
             c,
             holder: format!("{holder} (mcp {})", std::process::id()),
             idle,
+            turn_secs: TURN_SECS,
             leases: Arc::default(),
             claiming: Arc::default(),
         }
@@ -148,10 +170,43 @@ impl Server {
     /// released after 10 minutes without a tool call on that board. If the board is
     /// busy, the error names who holds it and for what. Claiming a board again keeps
     /// its lease, with the purpose and privacy of the first claim; to make a public
-    /// lease private, call release_board first.
+    /// lease private, call release_board first. With `wait`, you wait in line for a busy
+    /// board, first come, first served: the call returns at once with your place and a
+    /// command to run in the background, which ends when it is your turn. The board is
+    /// then held for you for 2 minutes; call claim_board again to take it, or
+    /// release_board to give it up. Claiming again before your turn only shows your place.
     #[tool]
     async fn claim_board(&self, Parameters(a): Parameters<Claim>) -> ToolResult {
-        let _claiming = self.claiming.lock().await;
+        let mut waits = self.claiming.lock().await;
+        let turn = match waits.get_mut(&a.board) {
+            Some(w) => {
+                if let Ok(s) = self.c.wait(&w.id).await
+                    && let WaitState::Waiting { place, busy } = s.state
+                {
+                    return self.waiting(&a.board, &w.id, place, busy);
+                }
+                // The wait is over, and the daemon has sent how.
+                let Ok(event) = tokio::time::timeout(EVENT, w.line.next()).await else {
+                    return Err(err("no_answer", "stellwerkd did not answer in time".into()));
+                };
+                let line = waits.remove(&a.board).map(|w| w.line);
+                match event {
+                    Ok(LineEvent::Granted(r)) => self.hold(&a.board, r.token, line),
+                    Ok(_) => unreachable!("sent only once"),
+                    Err(e) => {
+                        return Err(err(
+                            "wait_lost",
+                            format!(
+                                "your place in line for {} is gone: {e}; claim_board again",
+                                a.board
+                            ),
+                        ));
+                    }
+                }
+                true
+            }
+            None => false,
+        };
         // One lock for both, so the renewer cannot report the lease lost in between.
         let held = {
             let mut l = self.leases.lock().unwrap();
@@ -178,6 +233,16 @@ impl Server {
                 Err(e) => return Err(api(e)),
             }
         }
+        // Here, as the renewer may have found out first.
+        if turn {
+            return Err(err(
+                "turn_passed",
+                format!(
+                    "your turn on {} has passed; claim_board again to join the line",
+                    a.board
+                ),
+            ));
+        }
         let req = ClaimRequest {
             holder: self.holder.clone(),
             purpose: a.purpose,
@@ -186,28 +251,42 @@ impl Server {
             } else {
                 ReadPolicy::Public
             },
-            ttl_secs: lease::TTL_SECS,
+            ttl_secs: if a.wait {
+                self.turn_secs
+            } else {
+                lease::TTL_SECS
+            },
         };
-        let r = self.c.claim(&a.board, &req).await.map_err(api)?;
-        let mut l = self.leases.lock().unwrap();
-        // Spawned under the lock, so the renewer finds its entry.
-        let renewer = self.keep(a.board.clone(), r.token.clone());
-        let held = Held {
-            token: r.token,
-            used: Instant::now(),
-            renewer,
+        let (r, line) = if a.wait {
+            let line = self.c.wait_in_line(&a.board, &req, None).await;
+            let mut line = line.map_err(api)?;
+            match line.next().await.map_err(api)? {
+                LineEvent::Waiting { wait, place, busy } => {
+                    let answer = self.waiting(&a.board, &wait, place, busy);
+                    waits.insert(a.board, Waiting { id: wait, line });
+                    return answer;
+                }
+                LineEvent::Granted(r) => (r, Some(line)),
+                LineEvent::Failed(_) => unreachable!("next returns it as an error"),
+            }
+        } else {
+            (self.c.claim(&a.board, &req).await.map_err(api)?, None)
         };
-        l.held.insert(a.board.clone(), held);
+        self.hold(&a.board, r.token, line);
         ok(json!({"board": a.board, "lease": r.lease}))
     }
 
     /// Release a board claimed with claim_board, so others can use it. Call it when
     /// done; the server keeps the lease alive until then, but releases it after 10
     /// minutes without a tool call on that board. Refused with code `running` during a
-    /// flash, reset or serial write; the lease stays, so call it again afterwards.
+    /// flash, reset or serial write; the lease stays, so call it again afterwards. If you
+    /// wait for the board, this leaves the line or gives up your turn.
     #[tool]
     async fn release_board(&self, Parameters(a): Parameters<Board>) -> ToolResult {
-        let _claiming = self.claiming.lock().await;
+        let mut waits = self.claiming.lock().await;
+        if waits.remove(&a.board).is_some() {
+            return ok(json!({"released": a.board}));
+        }
         let token = self.need(&a.board)?;
         let released = self.c.release(&a.board, &token).await;
         // Refused during a flash, reset or write: the lease goes on, so keep renewing it.
@@ -334,6 +413,49 @@ impl Server {
         })
     }
 
+    /// The answer to claim_board while the agent is in line.
+    fn waiting(&self, board: &str, wait: &str, place: usize, busy: ErrorBody) -> ToolResult {
+        // Absolute, as the agent's shell may have another PATH, directory and environment.
+        let stw = std::env::current_exe().unwrap_or_else(|_| "stw".into());
+        let socket = std::path::absolute(self.c.socket());
+        let socket = socket.unwrap_or_else(|_| self.c.socket().into());
+        let command = format!(
+            "STELLWERK_SOCKET={} {} wait {wait}",
+            quoted(&socket),
+            quoted(&stw)
+        );
+        let turn = duration(Duration::from_secs(self.turn_secs));
+        ok(json!({
+            "waiting": {
+                "board": board,
+                "place": place,
+                "busy": busy,
+                "wait": wait,
+                "run_in_background": command,
+            },
+            "next": format!(
+                "Run the command in the background; it ends when it is your turn. The board is \
+                 then held for you for {turn}: call claim_board to take it, or release_board if \
+                 you no longer need it. release_board also leaves the line before that. If you \
+                 cannot run the command, call claim_board again to check."
+            ),
+        }))
+    }
+
+    /// Hold the lease `token` on `board` and keep it alive from now on.
+    fn hold(&self, board: &str, token: String, line: Option<Line>) {
+        let mut l = self.leases.lock().unwrap();
+        // Spawned under the lock, so the renewer finds its entry.
+        let renewer = self.keep(board.into(), token.clone());
+        let held = Held {
+            token,
+            used: Instant::now(),
+            renewer,
+            _line: line,
+        };
+        l.held.insert(board.into(), held);
+    }
+
     /// Drop the ended lease `token` on `board`, unless the renewer already did, and its
     /// lease_lost report: the caller ended it or claims again.
     fn forget(&self, board: &str, token: &str) {
@@ -431,6 +553,11 @@ pub async fn run(c: Client, holder: &str) -> ! {
     // Exit here: the runtime's blocking stdin read would hold up its shutdown until
     // the client writes or closes stdin.
     std::process::exit(if result.is_ok() { 0 } else { 1 })
+}
+
+/// `p` as one word of a shell command.
+fn quoted(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
 }
 
 fn duration(d: Duration) -> String {

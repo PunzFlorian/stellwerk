@@ -59,6 +59,14 @@ impl ApiError {
         )
     }
 
+    pub fn no_wait() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "no_wait",
+            "no such wait: the place in line is gone, or the id is wrong",
+        )
+    }
+
     pub fn write_timeout() -> Self {
         Self::new(
             StatusCode::GATEWAY_TIMEOUT,

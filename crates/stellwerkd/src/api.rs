@@ -39,6 +39,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/boards/{id}/detach", post(detach))
         .route("/boards/{id}/lease", post(claim).put(renew).delete(release))
         .route("/boards/{id}/line", post(wait_in_line))
+        .route("/waits/{id}", get(wait_state))
         .route("/boards/{id}/flash", post(flash))
         .route("/boards/{id}/reset", post(reset))
         .route("/boards/{id}/serial", get(read_serial).post(write_serial))
@@ -116,6 +117,14 @@ fn new_token() -> ApiResult<Token> {
     Ok(Token::from_bytes(secret))
 }
 
+/// Why a client in line cannot have board `id` right now.
+fn taken(st: &crate::daemon::State, id: &str, now: Instant) -> ApiError {
+    match st.reg.check(id, None, now) {
+        Err(e) if e != LeaseError::NotHeld => not_ready(st, id, e),
+        _ => ApiError::line(),
+    }
+}
+
 /// Claim board `id` under `token`, unless someone else is next in line for it.
 fn try_claim(
     st: &mut crate::daemon::State,
@@ -126,10 +135,7 @@ fn try_claim(
 ) -> ApiResult<proto::ClaimResponse> {
     let next = st.lines.get(id).and_then(|l| l.front());
     if next.is_some_and(|t| t != token) {
-        return Err(match st.reg.check(id, None, now) {
-            Err(e) if e != LeaseError::NotHeld => not_ready(st, id, e),
-            _ => ApiError::line(),
-        });
+        return Err(taken(st, id, now));
     }
     let read = match req.read {
         proto::ReadPolicy::Public => ReadPolicy::Public,
@@ -178,6 +184,7 @@ async fn wait_in_line(
     let place = Place {
         deadline: limit.and_then(|l| Instant::now().checked_add(l)),
         token: new_token()?,
+        wait: to_hex(new_token()?.as_bytes()),
         sh,
         id,
         req,
@@ -196,6 +203,28 @@ async fn wait_in_line(
     Ok(Response::new(Body::from_stream(lines)))
 }
 
+/// How the wait `wait` stands. Only reports: the id gives no access to the lease.
+async fn wait_state(State(sh): Sh, Path(wait): Path<String>) -> ApiResult<Json<proto::Wait>> {
+    let st = sh.lock();
+    let now = Instant::now();
+    let (board, token) = st.waits.get(&wait).ok_or_else(ApiError::no_wait)?;
+    let line = st.lines.get(board);
+    let state = if let Some(i) = line.and_then(|l| l.iter().position(|t| t == token)) {
+        proto::WaitState::Waiting {
+            place: i + 1,
+            busy: taken(&st, board, now).into(),
+        }
+    } else if let Some(l) = st.reg.held(board, token, now) {
+        proto::WaitState::Granted(lease_info(&l))
+    } else {
+        proto::WaitState::Passed
+    };
+    Ok(Json(proto::Wait {
+        board: board.clone(),
+        state,
+    }))
+}
+
 /// One client's place in the line for a board. Dropped when its connection closes: then
 /// it leaves the line, and a lease it has not confirmed by a renew is released.
 struct Place {
@@ -203,6 +232,8 @@ struct Place {
     id: String,
     req: proto::ClaimRequest,
     token: Token,
+    /// The id to look this wait up with; not secret, unlike `token`.
+    wait: String,
     deadline: Option<Instant>,
 }
 
@@ -226,8 +257,12 @@ impl Place {
         };
         let line = st.lines.entry(self.id.clone()).or_default();
         line.push_back(self.token.clone());
+        let place = line.len();
+        let wait = (self.id.clone(), self.token.clone());
+        st.waits.insert(self.wait.clone(), wait);
         Ok(proto::LineEvent::Waiting {
-            place: line.len(),
+            wait: self.wait.clone(),
+            place,
             busy: busy.into(),
         })
     }
@@ -283,6 +318,7 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut st = self.sh.lock();
         self.leave(&mut st);
+        st.waits.remove(&self.wait);
         if st.unconfirmed.get(&self.id) == Some(&self.token) {
             st.unconfirmed.remove(&self.id);
             let now = Instant::now();
