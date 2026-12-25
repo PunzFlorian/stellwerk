@@ -14,7 +14,8 @@ commits after it hold these changes.
   `new_from_claimed` returns a failed USB write as an error; it used to panic.
 - `src/espusbjtag/mod.rs`: added `EspUsbJtag::from_interface`.
 - `src/image_format.rs`: added `IdfLoader::check`, which builds the image without a board,
-  so a bad file is found before the CPU is reset and halted.
+  so a bad file is found before the CPU is reset and halted, and returns the image's
+  partition table.
 
 Why: a probe-rs `Session` owns its probe and releases the USB interface when dropped,
 so a daemon that wants to keep the interface claimed between sessions has to build each

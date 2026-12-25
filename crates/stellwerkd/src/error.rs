@@ -75,6 +75,14 @@ impl ApiError {
         )
     }
 
+    pub fn would_not_start(why: &str) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "would_not_start",
+            format!("nothing written, board restarted: {why}"),
+        )
+    }
+
     pub fn lease_expiring(left: Duration) -> Self {
         Self::new(
             StatusCode::CONFLICT,

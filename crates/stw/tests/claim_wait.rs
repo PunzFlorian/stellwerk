@@ -1,5 +1,5 @@
-//! `stw claim --wait` and `stw wait` as processes, against the real stellwerkd on fake
-//! hardware: what goes to stdout, exit codes, and a client that is killed.
+//! `stw claim --wait`, `stw wait` and `stw flash` as processes, against the real stellwerkd
+//! on fake hardware: what goes to stdout, exit codes, and a client that is killed.
 
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -16,6 +16,7 @@ const B: &str = "02:00:00:00:00:01";
 const DEADLINE: Duration = Duration::from_secs(20);
 
 struct Daemon {
+    fake: Fake,
     socket: PathBuf,
 }
 
@@ -36,8 +37,15 @@ async fn start() -> Daemon {
     let fake = Fake::default();
     fake.world().devices = vec![(B.into(), 1, Behaviour::Ok)];
     let stop = std::future::pending();
-    tokio::spawn(stellwerkd::serve(listener, fake, TIMING, true, false, stop));
-    let d = Daemon { socket };
+    tokio::spawn(stellwerkd::serve(
+        listener,
+        fake.clone(),
+        TIMING,
+        true,
+        false,
+        stop,
+    ));
+    let d = Daemon { fake, socket };
     d.until("attached").await;
     d
 }
@@ -172,7 +180,7 @@ async fn killed_at_the_grant_frees_the_board() {
 
 /// `stw mcp` as a process, initialized.
 struct Mcp {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
 }
@@ -183,12 +191,13 @@ impl Mcp {
         let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut m = Mcp {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
-            _child: child,
+            child,
         };
         let init = json!({
             "protocolVersion": "2025-11-25",
@@ -271,4 +280,42 @@ async fn stw_wait_ends_when_it_is_the_agents_turn() {
     assert!(o.stdout.is_empty());
     let want = "stw: no such wait: the place in line is gone, or the id is wrong\n";
     assert_eq!(String::from_utf8(o.stderr).unwrap(), want);
+}
+
+#[tokio::test]
+async fn mcp_session_that_ends_right_after_a_claim_reports_nothing() {
+    let d = start().await;
+    // More than once, as the first renew may win the race.
+    for _ in 0..10 {
+        let mut m = Mcp::start(&d).await;
+        let claim = json!({"board": B, "purpose": "test fix", "wait": true});
+        assert_eq!(m.call("claim_board", claim).await["board"], B);
+        drop(m.stdin);
+        let o = m.child.wait_with_output().await.unwrap();
+        assert_eq!(String::from_utf8(o.stderr).unwrap(), "");
+        d.until("attached  -").await;
+    }
+}
+
+#[tokio::test]
+async fn flash_prints_the_note_or_the_refusal() {
+    let d = start().await;
+    let t = d.claim(&[]).await;
+    let files = ["/fw/app.elf", "--bootloader", "/fw/boot.bin"];
+    let target = ["--partitions", "/fw/table.csv", "--app-partition", "ota_0"];
+    let args = [&["flash", B, "--token", &t][..], &files, &target].concat();
+    let flash = async |code: i32, stderr: &str| {
+        let o = d.stw(&args).await;
+        assert_eq!(o.status.code(), Some(code), "{o:?}");
+        assert!(o.stdout.is_empty(), "{o:?}");
+        assert_eq!(String::from_utf8(o.stderr).unwrap(), stderr);
+    };
+    flash(0, "").await;
+    for note in ["otadata selected ota_1; cleared it", "warning: otadata"] {
+        d.fake.world().flash_note = Some(note.into());
+        flash(0, &format!("stw: {note}\n")).await;
+    }
+    d.fake.world().refuse_flash = Some("ota_1 would start".into());
+    let refused = "stw: nothing written, board restarted: ota_1 would start\n";
+    flash(1, refused).await;
 }

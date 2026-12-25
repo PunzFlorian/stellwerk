@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::{RequestBuilder, Response, Url};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use stellwerk_proto as proto;
 
@@ -163,14 +163,26 @@ impl Client {
         self.send(r).await.map(drop)
     }
 
-    /// The request's paths must be absolute.
-    pub async fn flash(&self, id: &str, token: &str, req: &proto::FlashRequest) -> Result<()> {
+    /// The request's paths must be absolute. Returns what the daemon has to say about a
+    /// flash that succeeded.
+    pub async fn flash(
+        &self,
+        id: &str,
+        token: &str,
+        req: &proto::FlashRequest,
+    ) -> Result<Option<String>> {
         let r = self
             .http
             .post(url(id, "flash"))
             .bearer_auth(token)
             .json(req);
-        self.send(r).await.map(drop)
+        let resp = self.send(r).await?;
+        if resp.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        json::<proto::FlashResponse>(resp)
+            .await
+            .map(|r| Some(r.note))
     }
 
     pub async fn reset(&self, id: &str, token: &str) -> Result<()> {

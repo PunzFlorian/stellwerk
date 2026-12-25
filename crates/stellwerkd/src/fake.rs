@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::Timing;
-use crate::hw::{AttachError, Board, Hw, IdfImage, Result};
+use crate::hw::{AttachError, Board, Flashed, Hw, IdfImage, Result};
 
 /// Discovery timing fast enough for tests: unplugs show within about 10 ms.
 pub const TIMING: Timing = Timing {
@@ -43,6 +43,10 @@ pub struct World {
     pub hold_image: bool,
     /// The next flash fails.
     pub fail_flash: bool,
+    /// The next flash is refused with this text, before anything is written.
+    pub refuse_flash: Option<String>,
+    /// The next flash succeeds with this note.
+    pub flash_note: Option<String>,
     /// The next flash panics.
     pub panic_flash: bool,
     /// The next serial write times out.
@@ -126,7 +130,7 @@ impl Board for FakeBoard {
         Ok(())
     }
 
-    fn flash(&mut self, image: &IdfImage) -> Result<()> {
+    fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
         self.0.begin(&|| false);
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {
@@ -135,8 +139,12 @@ impl Board for FakeBoard {
         if std::mem::take(&mut w.panic_flash) {
             panic!("fake flash panic");
         }
+        if let Some(why) = w.refuse_flash.take() {
+            w.log.push("reset".into());
+            return Ok(Flashed::Refused(why));
+        }
         w.log.push(format!("flash {}", image.elf.display()));
-        Ok(())
+        Ok(Flashed::Done(w.flash_note.take()))
     }
 
     fn reset(&mut self) -> Result<()> {

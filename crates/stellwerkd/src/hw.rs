@@ -4,13 +4,14 @@ use std::io::{self, Read};
 use std::time::Duration;
 
 use stellwerk_hw::Esp32Board;
-pub use stellwerk_hw::{AttachError, IdfImage, Result};
+pub use stellwerk_hw::{AttachError, Flashed, IdfImage, Result};
 
 /// An attached board. Owned by one board thread.
 pub trait Board: Send {
     /// Check the files of `image` without touching the board. It may panic on broken files.
     fn check_image(&self, image: &IdfImage) -> Result<()>;
-    fn flash(&mut self, image: &IdfImage) -> Result<()>;
+    /// Write `image` and reset, or refuse and reset if the new app would not start.
+    fn flash(&mut self, image: &IdfImage) -> Result<Flashed>;
     fn reset(&mut self) -> Result<()>;
     /// Serial output, waiting up to about 100 ms; `TimedOut` means nothing arrived.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
@@ -52,7 +53,7 @@ impl Board for Esp32Board {
         Esp32Board::check_image(self, image)
     }
 
-    fn flash(&mut self, image: &IdfImage) -> Result<()> {
+    fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
         Esp32Board::flash(self, image)
     }
 

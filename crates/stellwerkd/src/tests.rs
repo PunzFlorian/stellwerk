@@ -324,6 +324,35 @@ async fn flash_paths_must_be_absolute() {
 }
 
 #[tokio::test]
+async fn flash_answers_with_its_note() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().flash_note = Some("otadata selected ota_1".into());
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"note": "otadata selected ota_1"}));
+}
+
+#[tokio::test]
+async fn refused_flash_leaves_the_board_attached() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().refuse_flash = Some("ota_1 would start".into());
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["code"], "would_not_start");
+    assert_eq!(
+        v["message"],
+        "nothing written, board restarted: ota_1 would start"
+    );
+    d.reset_works(&token).await;
+    assert_eq!(d.fake.world().log, ["reset", "reset"]);
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
 async fn failed_flash_reattaches_and_keeps_lease() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
