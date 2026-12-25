@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use stellwerk_proto::FlashRequest;
 
 const NAME: &str = "stellwerk.toml";
@@ -24,6 +25,9 @@ pub struct Image {
 struct Defaults {
     bootloader: Option<PathBuf>,
     partitions: Option<PathBuf>,
+    /// Names for boards, see [`crate::names`]. A mistake in them does not stop a flash.
+    #[serde(default, rename = "boards")]
+    _boards: IgnoredAny,
 }
 
 impl Image {
@@ -279,6 +283,11 @@ mod tests {
         let (req, from) = image.request(NAMES).unwrap();
         assert_eq!(req.bootloader, Path::new("/fw/b.bin"));
         assert_eq!((req.partition_table, from), (table, Some(file)));
+
+        // Nor do the names for boards matter, right or wrong.
+        d.file(NAME, &format!("{text}[boards]\nsensor-board = 3\n"));
+        d.file("boot/b.bin", "");
+        assert!(only_elf(elf.clone()).request(NAMES).is_ok());
 
         // With everything given, not even a broken file matters.
         d.file(NAME, "broken");

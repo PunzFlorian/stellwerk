@@ -17,6 +17,8 @@ use stellwerk_proto::{self as proto, ErrorBody, LeaseInfo, ReadPolicy};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::client::{Client, Error, Serial};
+use crate::names::tests::Home;
+use crate::names::{Config, Names};
 use crate::{Args, absolute, board_table, lease, mcp, parse_ttl};
 
 #[test]
@@ -92,7 +94,7 @@ fn discover_columns_align() {
         state,
         lease,
     };
-    let table = board_table(&[
+    let boards = [
         board(
             ID,
             Some("esp32s3"),
@@ -106,19 +108,28 @@ fn discover_columns_align() {
             None,
         ),
         board("AA:03", None, proto::BoardState::Absent, None),
-    ]);
+    ];
     assert_eq!(
-        table,
+        board_table(&boards, &Names::default()),
         "02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
          AA:02              IDCODE [0x5c25]  unsupported  -\n\
          AA:03              -                absent       -\n"
     );
-    assert_eq!(board_table(&[]), "");
+    assert_eq!(board_table(&[], &Names::default()), "");
+
+    let h = Home::new();
+    h.config(&format!("[boards]\nsensor-board = \"{ID}\"\n"));
+    assert_eq!(
+        board_table(&boards, &h.get().load().unwrap()),
+        "02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)  sensor-board\n\
+         AA:02              IDCODE [0x5c25]  unsupported  -\n\
+         AA:03              -                absent       -\n"
+    );
 }
 
 const ID: &str = "02:00:00:00:00:01";
 const TOKEN: &str = "00112233445566778899aabbccddeeff";
-/// Token of board `flaky`: every renew of it fails.
+/// Token of board `AA:flaky`: every renew of it fails.
 const FLAKY: &str = "ffffffffffffffffffffffffffffffff";
 
 /// What the fake was asked to do: `claim <holder>`, `renew <ttl>`, `release`.
@@ -146,8 +157,8 @@ fn authed(h: &HeaderMap) -> bool {
     h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"))
 }
 
-/// A fake stellwerkd: board `ID` is free, board `busy` is held by `alice`, board
-/// `plain` answers attach with a non-JSON error, board `flaky` loses its lease.
+/// A fake stellwerkd: board `ID` is free, board `AA:busy` is held by `alice`, board
+/// `plain` answers attach with a non-JSON error, board `AA:flaky` loses its lease.
 fn fake(log: Log) -> Router {
     Router::new()
         .route(
@@ -177,13 +188,13 @@ fn fake(log: Log) -> Router {
                 |State(log): State<Log>,
                  UrlPath(id): UrlPath<String>,
                  Json(req): Json<proto::ClaimRequest>| async move {
-                    if id == "busy" {
+                    if id == "AA:busy" {
                         return err(StatusCode::CONFLICT, "busy", Some(lease_info("alice")));
                     }
                     log.lock().unwrap().push(format!("claim {}", req.holder));
                     // Echo the id and request back, to check what was sent.
                     Json(proto::ClaimResponse {
-                        token: if id == "flaky" { FLAKY } else { TOKEN }.into(),
+                        token: if id == "AA:flaky" { FLAKY } else { TOKEN }.into(),
                         lease: LeaseInfo {
                             holder: format!("{id}/{}", req.holder),
                             purpose: req.purpose,
@@ -318,7 +329,7 @@ async fn client_against_fake_daemon() {
     assert_eq!(r.lease.holder, format!("{ID}/me"));
     assert_eq!(r.lease.read, ReadPolicy::Private);
     assert_eq!(r.lease.expires_in_secs, 600);
-    let busy = api(c.claim("busy", &req).await.unwrap_err());
+    let busy = api(c.claim("AA:busy", &req).await.unwrap_err());
     assert_eq!(busy.code, "busy");
     assert_eq!(busy.lease.unwrap().holder, "alice");
 
@@ -390,7 +401,7 @@ pub(crate) struct McpClient {
 
 impl McpClient {
     pub(crate) async fn start(c: Client, idle: Duration) -> Self {
-        Self::serve(mcp::Server::new(c, "me", idle)).await
+        Self::serve(mcp::Server::new(c, Config::default(), "me", idle)).await
     }
 
     pub(crate) async fn serve(s: mcp::Server) -> Self {
@@ -539,7 +550,7 @@ async fn mcp_tools_against_fake_daemon() {
         true
     );
 
-    let busy = json!({"board": "busy", "purpose": "x"});
+    let busy = json!({"board": "AA:busy", "purpose": "x"});
     let e = m.call("claim_board", busy).await.unwrap_err();
     assert_eq!(
         (&e["code"], &e["lease"]["holder"]),
@@ -574,7 +585,7 @@ async fn mcp_tools_against_fake_daemon() {
     assert_eq!(r, want);
     // Unclaimed boards read without a token; no `since` reports nothing dropped.
     let r = m
-        .call("serial_read", json!({"board": "other"}))
+        .call("serial_read", json!({"board": "AA:other"}))
         .await
         .unwrap();
     assert_eq!((&r["dropped"], &r["truncated"]), (&json!(0), &json!(false)));
@@ -605,10 +616,10 @@ async fn mcp_reports_lost_and_idle_leases() {
     let mut m = McpClient::start(c, idle).await;
 
     // The first renew goes out at once and fails for `flaky`.
-    let flaky = json!({"board": "flaky", "purpose": "x"});
+    let flaky = json!({"board": "AA:flaky", "purpose": "x"});
     m.call("claim_board", flaky).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let w = json!({"board": "flaky", "data": "x"});
+    let w = json!({"board": "AA:flaky", "data": "x"});
     let e = m.call("serial_write", w.clone()).await.unwrap_err();
     assert_eq!(e["code"], "lease_lost");
     assert!(

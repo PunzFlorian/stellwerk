@@ -1,6 +1,6 @@
 //! stw: CLI client for stellwerkd, and `stw mcp` (MCP server over stdio).
 //!
-//! A board is named by its USB serial, as `stw discover` lists it.
+//! A board is given by its USB serial, as `stw discover` lists it, or by a name, see [`names`].
 
 mod client;
 mod defaults;
@@ -9,6 +9,7 @@ mod e2e;
 mod lease;
 mod mcp;
 mod monitor;
+mod names;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,7 @@ use std::time::Duration;
 use stellwerk_proto::{self as proto, ClaimRequest, ReadPolicy};
 
 use client::Client;
+use names::{Config, Names};
 
 const USAGE: &str = "usage:
   stw discover
@@ -36,7 +38,8 @@ const USAGE: &str = "usage:
   stw monitor <board> [--token <t>] [--private] [--purpose <text>] [--holder <name>]
   stw mcp [--holder <name>]
 
-<board> is the USB serial from `stw discover`. Durations: Ns or Nm; --ttl at most 10m.
+<board> is the USB serial from `stw discover`, or a name for it from stellwerk/config.toml in
+$XDG_CONFIG_HOME or ~/.config, or from a file included there. Durations: Ns or Nm; --ttl at most 10m.
 flash takes a missing --bootloader or --partitions from stellwerk.toml in the directory of the ELF
 or above. Without --app-partition the app goes to factory, or ota_0 if there is no factory partition.
 claim prints the token. With --wait it waits in line for a busy board, without a duration for as
@@ -78,19 +81,29 @@ async fn run(args: Vec<String>) -> Result<()> {
     let mut a = Args::parse(args)?;
     let socket = proto::socket_path(|k| std::env::var_os(k), cfg!(target_os = "macos"))?;
     let c = Client::new(socket)?;
+    let config = Config::from_env(|k| std::env::var_os(k));
     let pos = std::mem::take(&mut a.pos);
     let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
     match pos[..] {
         ["discover"] => {
             a.done()?;
-            print!("{}", board_table(&c.boards().await?));
+            let boards = c.boards().await?;
+            // The list is useful without names too.
+            let names = config.load().unwrap_or_else(|e| {
+                eprintln!("stw: {e}");
+                Names::default()
+            });
+            warn(&names);
+            print!("{}", board_table(&boards, &names));
         }
         ["attach", id] => {
             a.done()?;
+            let id = &serial(&config, id)?;
             c.attach(id).await?
         }
         ["detach", id] => {
             a.done()?;
+            let id = &serial(&config, id)?;
             c.detach(id).await?
         }
         ["claim", id] => {
@@ -98,6 +111,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             let req = a.claim("stw claim", ttl);
             let wait = a.get("wait");
             a.done()?;
+            let id = &serial(&config, id)?;
             match wait {
                 None => println!("{}", c.claim(id, &req).await?.token),
                 Some(limit) => {
@@ -109,18 +123,20 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         ["wait", id] => {
             a.done()?;
-            println!("{}", wait(&c, id).await?);
+            println!("{}", wait(&c, id, &config).await?);
         }
         ["renew", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
             let token = a.need("token")?;
             a.done()?;
+            let id = &serial(&config, id)?;
             let l = c.renew(id, &token, ttl).await?;
             println!("expires in {}s", l.expires_in_secs);
         }
         ["release", id] => {
             let token = a.need("token")?;
             a.done()?;
+            let id = &serial(&config, id)?;
             c.release(id, &token).await?
         }
         ["flash", id, elf] => {
@@ -133,6 +149,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             };
             let token = a.need("token")?;
             a.done()?;
+            let id = &serial(&config, id)?;
             let (req, file) = image.request(["--bootloader", "--partitions"])?;
             if let Some(file) = file {
                 eprintln!("stw: defaults from {}", file.display());
@@ -144,6 +161,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         ["reset", id] => {
             let token = a.need("token")?;
             a.done()?;
+            let id = &serial(&config, id)?;
             c.reset(id, &token).await?
         }
         ["monitor", id] => {
@@ -152,16 +170,36 @@ async fn run(args: Vec<String>) -> Result<()> {
                 None => monitor::Lease::Claim(a.claim("stw monitor", lease::TTL_SECS)),
             };
             a.done()?;
+            let id = &serial(&config, id)?;
             monitor::run(&c, id, lease).await?
         }
         ["mcp"] => {
             let holder = a.holder();
             a.done()?;
-            mcp::run(c, &holder).await
+            mcp::run(c, &holder, config).await
         }
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+/// The serial number of `board`, which is one or a name. Says which board a name is: the
+/// daemon's errors do not, and the name may have moved.
+fn serial(config: &Config, board: &str) -> Result<String> {
+    if names::is_serial(board) {
+        return Ok(board.into());
+    }
+    let names = config.load()?;
+    let serial = names.serial(board)?;
+    warn(&names);
+    eprintln!("stw: {board} is {serial}");
+    Ok(serial.into())
+}
+
+fn warn(names: &Names) {
+    for w in names.warnings() {
+        eprintln!("stw: {w}");
+    }
 }
 
 /// Claim, waiting in line while the board is busy; prints the token.
@@ -190,7 +228,7 @@ async fn claim_waiting(
 
 /// Until the client behind the wait `id` has its board. Only looks; the lease is taken or
 /// given back by that client.
-async fn wait(c: &Client, id: &str) -> Result<String> {
+async fn wait(c: &Client, id: &str, config: &Config) -> Result<String> {
     loop {
         let w = c.wait(id).await?;
         match w.state {
@@ -198,11 +236,12 @@ async fn wait(c: &Client, id: &str) -> Result<String> {
             proto::WaitState::Granted(l) => {
                 return Ok(format!(
                     "{} is held for you for {} s: call claim_board to take it, or release_board if you no longer need it",
-                    w.board, l.expires_in_secs
+                    config.label(&w.board),
+                    l.expires_in_secs
                 ));
             }
             proto::WaitState::Passed => {
-                return Err(format!("your turn on {} has passed", w.board).into());
+                return Err(format!("your turn on {} has passed", config.label(&w.board)).into());
             }
         }
     }
@@ -315,17 +354,21 @@ fn absolute(p: &str) -> Result<PathBuf> {
     Ok(std::path::absolute(Path::new(p))?)
 }
 
-/// One line per board: id, chip, state, lease, in aligned columns.
-fn board_table(boards: &[proto::Board]) -> String {
-    let rows: Vec<[String; 4]> = boards.iter().map(board_row).collect();
+/// One line per board: id, chip, state, lease, name if it has one, in aligned columns.
+/// The name comes last, so that the others stay where scripts expect them.
+fn board_table(boards: &[proto::Board], names: &Names) -> String {
+    let rows: Vec<[String; 5]> = boards.iter().map(|b| board_row(b, names)).collect();
     let width = |i: usize| rows.iter().map(|r| r[i].len()).max().unwrap_or(0);
-    let (w0, w1, w2) = (width(0), width(1), width(2));
+    let (w0, w1, w2, w3) = (width(0), width(1), width(2), width(3));
     rows.iter()
-        .map(|[id, chip, state, lease]| format!("{id:w0$}  {chip:w1$}  {state:w2$}  {lease}\n"))
+        .map(|[id, chip, state, lease, name]| {
+            let row = format!("{id:w0$}  {chip:w1$}  {state:w2$}  {lease:w3$}  {name}");
+            format!("{}\n", row.trim_end())
+        })
         .collect()
 }
 
-fn board_row(b: &proto::Board) -> [String; 4] {
+fn board_row(b: &proto::Board, names: &Names) -> [String; 5] {
     let state = match b.state {
         proto::BoardState::Attached => "attached",
         proto::BoardState::HeldElsewhere => "held_elsewhere",
@@ -347,5 +390,6 @@ fn board_row(b: &proto::Board) -> [String; 4] {
         None => "-".into(),
     };
     let chip = b.chip.clone().unwrap_or_else(|| "-".into());
-    [b.id.clone(), chip, state.into(), lease]
+    let name = names.shown(&b.id).unwrap_or_default().into();
+    [b.id.clone(), chip, state.into(), lease, name]
 }

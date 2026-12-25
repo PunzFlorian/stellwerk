@@ -8,6 +8,7 @@ fn stw(socket: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_stw"))
         .args(args)
         .env("STELLWERK_SOCKET", socket)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .output()
         .unwrap()
 }
@@ -36,7 +37,11 @@ fn help_and_version_succeed() {
 #[test]
 fn errors_exit_1() {
     // The last one is a claim with the purpose "--help", not a call for help.
-    for args in [&[][..], &["--nope"], &["claim", "B", "--purpose", "--help"]] {
+    for args in [
+        &[][..],
+        &["--nope"],
+        &["claim", "AA:01", "--purpose", "--help"],
+    ] {
         let o = stw("/nonexistent", args);
         assert_eq!(o.status.code(), Some(1), "{args:?}");
         assert!(o.stdout.is_empty(), "{args:?}");
@@ -59,7 +64,7 @@ fn busy_exits_3() {
         )
         .unwrap();
     });
-    let o = stw(path.to_str().unwrap(), &["detach", "B"]);
+    let o = stw(path.to_str().unwrap(), &["detach", "AA:01"]);
     let _ = std::fs::remove_file(path);
     assert_eq!(o.status.code(), Some(3));
     assert_eq!(o.stderr, b"stw: busy, held by alice\n");
