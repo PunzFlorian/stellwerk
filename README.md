@@ -218,6 +218,7 @@ included files that do not exist. `stw discover` shows the serial number, which 
 
 `<name> is now <new>, but you have <old> by that name; release_board <old> first` (MCP): the
 name was moved to another board while the agent had a lease or a place in line on the first.
+Without either, it says `<name> is now <new>, it was <old>; call again if you mean <new>` once.
 
 ## License
 

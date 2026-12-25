@@ -66,7 +66,10 @@ struct Leases {
     held: HashMap<String, Held>,
     /// Why a lease ended without release_board; reported once on the next call.
     lost: HashMap<String, String>,
-    /// The board each name meant when the agent last used it.
+    /// What the agent called each board when it last claimed it. Counts only while the
+    /// board is held or waited for.
+    claimed_as: HashMap<String, String>,
+    /// The board that each name meant when the agent last used or listed it, by name.
     named: HashMap<String, String>,
 }
 
@@ -172,14 +175,15 @@ impl Server {
             eprintln!("stw mcp: {e}");
             Default::default()
         });
-        let held = &self.leases.lock().unwrap().held;
+        let l = &mut *self.leases.lock().unwrap();
         let boards: Vec<_> = boards
             .into_iter()
             .map(|b| {
                 let mut v = json!(b);
-                v["claimed_here"] = held.contains_key(&b.id).into();
+                v["claimed_here"] = l.held.contains_key(&b.id).into();
                 if let Some(name) = names.shown(&b.id) {
                     v["name"] = name.into();
+                    l.named.insert(name.into(), b.id);
                 }
                 v
             })
@@ -199,8 +203,10 @@ impl Server {
     /// release_board to give it up. Claiming again before your turn only shows your place.
     #[tool]
     async fn claim_board(&self, Parameters(mut a): Parameters<Claim>) -> ToolResult {
-        a.board = self.serial(&a.board).await?;
+        let board = self.serial(&a.board).await?;
+        let given = std::mem::replace(&mut a.board, board.clone());
         let mut waits = self.claiming.lock().await;
+        self.leases.lock().unwrap().claimed_as.insert(board, given);
         let turn = match waits.get_mut(&a.board) {
             Some(w) => {
                 if let Ok(s) = self.c.wait(&w.id).await
@@ -444,17 +450,23 @@ impl ServerHandler for Server {
 }
 
 impl Server {
-    /// The serial number of `board`, which is one or a name. A name that has moved to
-    /// another board is refused while the agent has the first one: it would work on a
-    /// board it did not mean.
+    /// The serial number of `board`, which is one or a name. If a name has moved to another
+    /// board, the agent may not mean that one. So it is refused while the agent has the
+    /// first board by that name, and otherwise once.
     async fn serial(&self, board: &str) -> Result<String, String> {
         if names::is_serial(board) {
             return Ok(board.into());
         }
         let names = self.config.load().map_err(|e| err("bad_request", e))?;
         let new = names.serial(board).map_err(|e| err("bad_request", e))?;
-        let old = self.leases.lock().unwrap().named.get(board).cloned();
-        if let Some(old) = old.filter(|old| old != new) {
+        let (before, others) = {
+            let mut l = self.leases.lock().unwrap();
+            let before = l.named.insert(board.into(), new.into());
+            let others = l.claimed_as.iter();
+            let others = others.filter(|(id, name)| *name == board && *id != new);
+            (before, others.map(|(id, _)| id.clone()).collect::<Vec<_>>())
+        };
+        for old in others {
             let waits = self.claiming.lock().await.contains_key(&old);
             if waits || self.leases.lock().unwrap().held.contains_key(&old) {
                 return Err(err(
@@ -465,9 +477,13 @@ impl Server {
                 ));
             }
         }
-        let mut l = self.leases.lock().unwrap();
-        l.named.insert(board.into(), new.into());
-        Ok(new.into())
+        match before {
+            Some(old) if old != new => Err(err(
+                "name_moved",
+                format!("{board} is now {new}, it was {old}; call again if you mean {new}"),
+            )),
+            _ => Ok(new.into()),
+        }
     }
 
     /// The token of this server's lease on `board`, if any; marks the board used. A

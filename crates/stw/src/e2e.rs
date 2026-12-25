@@ -1153,6 +1153,73 @@ async fn mcp_takes_a_name_or_a_serial() {
     m.close().await;
 }
 
+fn moved_once(old: &str, new: &str) -> serde_json::Value {
+    let msg = format!("sensor-board is now {new}, it was {old}; call again if you mean {new}");
+    json!({"code": "name_moved", "message": msg})
+}
+
+/// The agent has the board that the name means now, so nothing else stops a flash.
+#[tokio::test]
+async fn mcp_says_once_that_a_name_moved() {
+    const OTHER: &str = "02:00:00:00:00:02";
+    let d = start(&[(B, 1, Behaviour::Ok), (OTHER, 2, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    d.wait_attached(OTHER).await;
+    let h = Home::new();
+    let names = |sensor: &str, display: &str| {
+        h.config(&format!(
+            "[boards]\nsensor-board = \"{sensor}\"\ndisplay-board = \"{display}\"\n"
+        ))
+    };
+    let claim = |board: &str| json!({"board": board, "purpose": "test"});
+    let mut flash = json!(image());
+    flash["board"] = "sensor-board".into();
+    let flashed = || format!("{:?}", d.fake.world().log).contains("flash");
+
+    // Known only from the list; both boards are claimed by serial.
+    names(B, OTHER);
+    let mut m = mcp_with_names(&d, &h).await;
+    m.call("list_boards", json!({})).await.unwrap();
+    m.call("claim_board", claim(B)).await.unwrap();
+    m.call("claim_board", claim(OTHER)).await.unwrap();
+    names(OTHER, B);
+    let e = m.call("flash", flash.clone()).await.unwrap_err();
+    assert_eq!(e, moved_once(B, OTHER));
+    assert!(!flashed());
+    // Listed again, the agent knows.
+    names(B, OTHER);
+    m.call("list_boards", json!({})).await.unwrap();
+    m.call("reset", claim("sensor-board")).await.unwrap();
+    m.close().await;
+
+    // The lease by that name is lost, and the agent has not heard of it yet.
+    let idle = Duration::from_secs(1);
+    let s = mcp::Server::new(d.c.clone(), h.get(), "me", idle);
+    let mut m = McpClient::serve(s).await;
+    m.call("claim_board", claim("sensor-board")).await.unwrap();
+    until(|| async { d.holder().await.is_none() }).await;
+    m.call("claim_board", claim(OTHER)).await.unwrap();
+    names(OTHER, B);
+    let e = m.call("flash", flash).await.unwrap_err();
+    assert_eq!(e, moved_once(B, OTHER));
+    assert!(!flashed());
+    m.close().await;
+    names(B, OTHER);
+
+    // Swapped after a release, both names work, also while the other board is held.
+    let mut m = mcp_with_names(&d, &h).await;
+    m.call("claim_board", claim("sensor-board")).await.unwrap();
+    m.call("release_board", claim("sensor-board"))
+        .await
+        .unwrap();
+    names(OTHER, B);
+    m.call("claim_board", claim("display-board")).await.unwrap();
+    let e = m.call("claim_board", claim("sensor-board")).await;
+    assert_eq!(e.unwrap_err(), moved_once(B, OTHER));
+    m.call("claim_board", claim("sensor-board")).await.unwrap();
+    m.close().await;
+}
+
 #[tokio::test]
 async fn mcp_refuses_a_name_that_moved() {
     const OTHER: &str = "02:00:00:00:00:02";
@@ -1195,6 +1262,8 @@ async fn mcp_refuses_a_name_that_moved() {
     m.call("release_board", json!({"board": OTHER}))
         .await
         .unwrap();
+    let e = m.call("claim_board", claim.clone()).await.unwrap_err();
+    assert_eq!(e, moved_once(OTHER, B));
     let r = m.call("claim_board", claim.clone()).await.unwrap();
     assert_eq!(r["waiting"]["board"], B);
     let wait = r["waiting"]["wait"].as_str().unwrap();
