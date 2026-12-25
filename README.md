@@ -36,11 +36,24 @@ stw discover                            # list boards and who holds them
 B=3C:84:27:00:00:01                     # a board's USB serial number, from discover
 T=$(stw claim $B --purpose "test fix")  # take a 10-minute lease, keep its token
 # write an ESP-IDF build, then reset the board
-stw flash $B --token $T firmware.elf \
-  --bootloader bootloader.bin --partitions partitions.csv --app-partition factory
+stw flash $B --token $T firmware.elf --bootloader bootloader.bin --partitions partitions.csv
 stw monitor $B --token $T               # serial output from now on; stdin goes to the board
 stw release $B --token $T               # free the board for the next claim
 ```
+
+To flash with only the ELF, put a `stellwerk.toml` in your firmware project. Paths in it are
+relative to the file:
+
+```toml
+bootloader = "bootloader.bin"
+partitions = "partitions.csv"
+```
+
+`stw flash` looks for it in the directory of the ELF and upward, up to the root of the Git
+repository, and says which file it used. The flags win over the file. If your target directory
+is outside the project, the file is not found; pass the flags. A file that belongs to another
+user (except root) is refused. Without `--app-partition`, the app goes to `factory`, or to
+`ota_0` if there is no factory partition.
 
 `stw monitor` shows output from the moment it starts. To see the boot log, leave it
 running in a second terminal, then flash or run `stw reset $B --token $T`.

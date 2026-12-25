@@ -18,12 +18,13 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
-use stellwerk_proto::{ClaimRequest, ErrorBody, FlashRequest, LineEvent, ReadPolicy, WaitState};
+use stellwerk_proto::{ClaimRequest, ErrorBody, LineEvent, ReadPolicy, WaitState};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::client::{self, Client, Line};
+use crate::defaults;
 use crate::lease;
 
 /// A lease is released after this long without a tool call naming its board.
@@ -107,12 +108,15 @@ struct Flash {
     board: String,
     /// Absolute path of the application ELF.
     elf: PathBuf,
-    /// Absolute path of the bootloader binary.
-    bootloader: PathBuf,
-    /// Absolute path of the partition table (CSV or binary).
-    partition_table: PathBuf,
-    /// Partition the application goes to, for example "factory" or "ota_0".
-    app_partition: String,
+    /// Absolute path of the bootloader binary. Default: `bootloader` in the project's
+    /// stellwerk.toml, looked for in the directory of the ELF and upward.
+    bootloader: Option<PathBuf>,
+    /// Absolute path of the partition table (CSV or binary). Default: `partitions` in the
+    /// project's stellwerk.toml.
+    partition_table: Option<PathBuf>,
+    /// Partition the application goes to. Leave it out for the default slot: factory, or
+    /// ota_0 if there is no factory partition.
+    app_partition: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -312,13 +316,19 @@ impl Server {
         ok(json!({"released": a.board}))
     }
 
-    /// Flash an ESP-IDF build to a claimed board and reset it. Read the new output
-    /// with serial_read from the returned serial_since. `note`, if there is one, says
-    /// what happened to the board's choice of OTA slot. Refused with code
+    /// Flash an ESP-IDF build to a claimed board and reset it. `board` and `elf` are enough
+    /// if the project has a stellwerk.toml; `defaults_from` then names the file used. Read
+    /// the new output with serial_read from the returned serial_since. `note`, if there is
+    /// one, says what happened to the board's choice of OTA slot. Refused with code
     /// `would_not_start`, with nothing written, if the bootloader would start another app.
     #[tool(annotations(destructive_hint = true))]
     async fn flash(&self, Parameters(a): Parameters<Flash>) -> ToolResult {
-        for p in [&a.elf, &a.bootloader, &a.partition_table] {
+        let given = [
+            Some(&a.elf),
+            a.bootloader.as_ref(),
+            a.partition_table.as_ref(),
+        ];
+        for p in given.into_iter().flatten() {
             if !p.is_absolute() {
                 return Err(err(
                     "bad_request",
@@ -326,22 +336,28 @@ impl Server {
                 ));
             }
         }
+        let image = defaults::Image {
+            elf: a.elf,
+            bootloader: a.bootloader,
+            partitions: a.partition_table,
+            app_partition: a.app_partition,
+        };
+        let (req, file) = image
+            .request(["bootloader", "partition_table"])
+            .map_err(|e| err("bad_request", e))?;
         let t = self.need(&a.board)?;
         self.c
             .renew(&a.board, &t, FLASH_TTL_SECS)
             .await
             .map_err(api)?;
         let since = self.serial_end(&a.board, &t).await?;
-        let req = FlashRequest {
-            elf: a.elf,
-            bootloader: a.bootloader,
-            partition_table: a.partition_table,
-            app_partition: a.app_partition,
-        };
         let note = self.c.flash(&a.board, &t, &req).await.map_err(api)?;
         let mut r = json!({"serial_since": since});
         if let Some(note) = note {
             r["note"] = note.into();
+        }
+        if let Some(file) = file {
+            r["defaults_from"] = file.display().to_string().into();
         }
         ok(r)
     }

@@ -3,6 +3,7 @@
 //! A board is named by its USB serial, as `stw discover` lists it.
 
 mod client;
+mod defaults;
 #[cfg(test)]
 mod e2e;
 mod lease;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use stellwerk_proto::{self as proto, ClaimRequest, FlashRequest, ReadPolicy};
+use stellwerk_proto::{self as proto, ClaimRequest, ReadPolicy};
 
 use client::Client;
 
@@ -29,12 +30,15 @@ const USAGE: &str = "usage:
   stw wait <wait>
   stw renew <board> --token <t> [--ttl 10m]
   stw release <board> --token <t>
-  stw flash <board> --token <t> <elf> --bootloader <bin> --partitions <csv> --app-partition <name>
+  stw flash <board> --token <t> <elf> [--bootloader <bin>] [--partitions <csv>]
+            [--app-partition <name>]
   stw reset <board> --token <t>
   stw monitor <board> [--token <t>] [--private] [--purpose <text>] [--holder <name>]
   stw mcp [--holder <name>]
 
 <board> is the USB serial from `stw discover`. Durations: Ns or Nm; --ttl at most 10m.
+flash takes a missing --bootloader or --partitions from stellwerk.toml in the directory of the ELF
+or above. Without --app-partition the app goes to factory, or ota_0 if there is no factory partition.
 claim prints the token. With --wait it waits in line for a busy board, without a duration for as
 long as it takes. mcp serves MCP on stdio. wait ends when it is the turn of an agent that waits
 over MCP; its claim_board names <wait>. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
@@ -120,14 +124,19 @@ async fn run(args: Vec<String>) -> Result<()> {
             c.release(id, &token).await?
         }
         ["flash", id, elf] => {
-            let req = FlashRequest {
+            let mut path = |flag| a.get(flag).map(|p| absolute(&p)).transpose();
+            let image = defaults::Image {
                 elf: absolute(elf)?,
-                bootloader: absolute(&a.need("bootloader")?)?,
-                partition_table: absolute(&a.need("partitions")?)?,
-                app_partition: a.need("app-partition")?,
+                bootloader: path("bootloader")?,
+                partitions: path("partitions")?,
+                app_partition: a.get("app-partition"),
             };
             let token = a.need("token")?;
             a.done()?;
+            let (req, file) = image.request(["--bootloader", "--partitions"])?;
+            if let Some(file) = file {
+                eprintln!("stw: defaults from {}", file.display());
+            }
             if let Some(note) = c.flash(id, &token, &req).await? {
                 eprintln!("stw: {note}");
             }

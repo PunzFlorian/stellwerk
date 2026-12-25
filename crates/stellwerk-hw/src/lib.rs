@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
+use esp_idf_part::PartitionTable;
 use nusb::MaybeFuture;
 use probe_rs::flashing::{
     self, DownloadOptions, FlashAlgorithm, FlashLoader, FlashProgress, Flasher,
@@ -39,7 +40,8 @@ pub struct IdfImage {
     pub elf: PathBuf,
     pub bootloader: PathBuf,
     pub partition_table: PathBuf,
-    pub app_partition: String,
+    /// Default: the app partition that starts without `otadata`.
+    pub app_partition: Option<String>,
 }
 
 /// How a flash ended that did not fail.
@@ -230,23 +232,29 @@ impl Esp32Board {
     /// Write `image` and reset, if the bootloader will then start it. Touches only the
     /// sectors the image covers and, if it selects another app, the one of `otadata`.
     pub fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
-        let table = check_image(&self.chip, image)?;
-        self.with_session(|s| flash(s, &table, image))
+        let (table, app) = check_image(&self.chip, image)?;
+        self.with_session(|s| flash(s, &table, image, &app))
     }
 }
 
 /// The steps of a flash that touch the chip, so tests can run without one.
 trait Chip {
     fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]>;
-    /// Write `image`, whose partition table has to be `table`, and clear the `otadata` at
-    /// `clear` with it.
-    fn write(&mut self, image: &IdfImage, table: &[u8], clear: Option<u32>) -> Result<()>;
+    /// Write `image`, whose partition table has to be `table`, to the partition `app`, and
+    /// clear the `otadata` at `clear` with it.
+    fn write(
+        &mut self,
+        image: &IdfImage,
+        app: &str,
+        table: &[u8],
+        clear: Option<u32>,
+    ) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
 }
 
-/// Write `image` with the partition table `table`. That table counts, not the one on the
+/// Write `image` with the partition table `table` to the partition `app`. That table counts, not the one on the
 /// board: it is the one the bootloader finds afterwards.
-fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed> {
+fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage, app: &str) -> Result<Flashed> {
     use otadata::Plan;
     let at = otadata::find(table);
     let entries = match at {
@@ -256,7 +264,7 @@ fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed
         }
         None => otadata::EMPTY,
     };
-    let (clear, note) = match otadata::plan(table, &image.app_partition, &entries)? {
+    let (clear, note) = match otadata::plan(table, app, &entries)? {
         Plan::Write => (None, None),
         Plan::Warn(note) => (None, Some(note)),
         Plan::Clear(note) => (at, Some(note)),
@@ -266,7 +274,7 @@ fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed
             return Ok(Flashed::Refused(why));
         }
     };
-    chip.write(image, table, clear)?;
+    chip.write(image, app, table, clear)?;
     chip.reset()?;
     Ok(Flashed::Done(note))
 }
@@ -310,8 +318,14 @@ impl Chip for Session {
         Ok(entries)
     }
 
-    fn write(&mut self, image: &IdfImage, table: &[u8], clear: Option<u32>) -> Result<()> {
-        let staged = stage(self, image, table, clear);
+    fn write(
+        &mut self,
+        image: &IdfImage,
+        app: &str,
+        table: &[u8],
+        clear: Option<u32>,
+    ) -> Result<()> {
+        let staged = stage(self, image, app, table, clear);
         Ok(or_restart(self, staged)?.commit(self, options())?)
     }
 
@@ -324,10 +338,11 @@ impl Chip for Session {
 fn stage(
     session: &mut Session,
     image: &IdfImage,
+    app: &str,
     table: &[u8],
     clear: Option<u32>,
 ) -> Result<FlashLoader> {
-    let mut staged = flashing::build_loader(session, &image.elf, loader(image), None)?;
+    let mut staged = flashing::build_loader(session, &image.elf, loader(image, app), None)?;
     check_table(&staged, table)?;
     if let Some(at) = clear {
         clear_otadata(&mut staged, at)?;
@@ -350,24 +365,32 @@ fn clear_otadata(staged: &mut FlashLoader, at: u32) -> Result<()> {
     Ok(staged.add_data(at.into(), &[0xff; otadata::SIZE])?)
 }
 
-fn loader(image: &IdfImage) -> IdfLoader {
+fn loader(image: &IdfImage, app: &str) -> IdfLoader {
     IdfLoader {
         bootloader: Some(image.bootloader.clone()),
         partition_table: Some(image.partition_table.clone()),
-        target_app_partition: Some(image.app_partition.clone()),
+        target_app_partition: Some(app.into()),
         ..Default::default()
     }
 }
 
-/// Returns the partition table in its binary form.
-fn check_image(chip: &str, image: &IdfImage) -> Result<Vec<u8>> {
+/// Returns the partition table in its binary form and the name of the app partition.
+fn check_image(chip: &str, image: &IdfImage) -> Result<(Vec<u8>, String)> {
     // espflash does not name the file it cannot read.
     for p in [&image.elf, &image.bootloader, &image.partition_table] {
         std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let table = loader(image).check(chip, &std::fs::read(&image.elf)?)?;
-    otadata::app(&table, &image.app_partition)?;
-    Ok(table)
+    let app = match &image.app_partition {
+        Some(name) => name.clone(),
+        // Not espflash's default: that is the partition named "factory", else the first app.
+        None => {
+            let table = PartitionTable::try_from(std::fs::read(&image.partition_table)?)?;
+            otadata::default_app(&table.to_bin()?)?
+        }
+    };
+    let table = loader(image, &app).check(chip, &std::fs::read(&image.elf)?)?;
+    otadata::app(&table, &app)?;
+    Ok((table, app))
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -618,20 +641,30 @@ mod tests {
             elf: file("app.elf", &tiny_elf()),
             bootloader: file("boot.bin", &boot),
             partition_table: file("table.csv", table),
-            app_partition: "factory".into(),
+            app_partition: Some("factory".into()),
         };
         let check = |image: IdfImage| {
             std::panic::catch_unwind(|| check_image("esp32s3", &image).map_err(|e| e.to_string()))
                 .unwrap_or_else(|_| Err("panicked".into()))
         };
-        let table = check(good()).unwrap();
-        assert_eq!(otadata::app(&table, "factory").unwrap(), 0);
+        let (table, app) = check(good()).unwrap();
+        assert_eq!(otadata::app(&table, &app).unwrap(), 0);
+        // espflash would take ota_1 here, the first app.
+        let slots = IdfImage {
+            partition_table: file(
+                "slots.csv",
+                b"ota_1,app,ota_1,0x10000,0x10000,\nslot_a,app,ota_0,0x20000,0x100000,\n",
+            ),
+            app_partition: None,
+            ..good()
+        };
+        assert_eq!(check(slots).unwrap().1, "slot_a");
         let nvs = IdfImage {
             partition_table: file(
                 "data.csv",
                 b"x,data,nvs,0x9000,0x7000,\nfactory,app,factory,0x10000,0x700000,\n",
             ),
-            app_partition: "x".into(),
+            app_partition: Some("x".into()),
             ..good()
         };
         assert_eq!(check(nvs).unwrap_err(), "x is not an app partition");
@@ -673,7 +706,7 @@ mod tests {
                 ..good()
             },
             IdfImage {
-                app_partition: "ota_7".into(),
+                app_partition: Some("ota_7".into()),
                 ..good()
             },
         ];
@@ -696,7 +729,7 @@ mod tests {
             }
             Ok(self.0)
         }
-        fn write(&mut self, _: &IdfImage, _: &[u8], clear: Option<u32>) -> Result<()> {
+        fn write(&mut self, _: &IdfImage, _: &str, _: &[u8], clear: Option<u32>) -> Result<()> {
             self.1.push(format!("write, clear {clear:x?}"));
             Ok(())
         }
@@ -714,10 +747,10 @@ mod tests {
                 elf: "/fw/app.elf".into(),
                 bootloader: "/fw/boot.bin".into(),
                 partition_table: "/fw/table.csv".into(),
-                app_partition: target.into(),
+                app_partition: None,
             };
             let mut chip = Log(entries, vec![]);
-            let r = flash(&mut chip, table, &image);
+            let r = flash(&mut chip, table, &image, target);
             (r, chip.1.join("; "))
         };
         let run = |table: &[u8], target: &str, entries| {
