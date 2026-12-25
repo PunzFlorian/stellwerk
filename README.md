@@ -66,12 +66,37 @@ If the board is busy, `stw claim $B --wait` waits in line until it has the lease
 `--wait 10m` gives up after 10 minutes. stdout has only the token, so
 `T=$(stw claim $B --wait) && stw flash $B --token $T ...` works.
 
-`stw discover` prints one line per board: USB serial number, chip, state, lease.
+`stw discover` prints one line per board: USB serial number, chip, state, lease, and its name
+if it has one.
 
 ```
 3C:84:27:00:00:01  esp32s3  attached  -
-3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 52s)
+3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 52s)  sensor-board
 ```
+
+### Board names
+
+A name works wherever a USB serial number does: `stw claim sensor-board`. Your names are in
+`~/.config/stellwerk/config.toml`, or in `stellwerk/config.toml` in `$XDG_CONFIG_HOME`. To use
+the names of a team, include the `stellwerk.toml` of its project:
+
+```toml
+[[include]]
+path = "~/path/to/project/stellwerk.toml"
+
+[boards]
+my-own-board = "3C:84:27:00:00:05"
+```
+
+The project has the same `[boards]` block in its `stellwerk.toml`, next to the paths for
+`stw flash`. Its names count only where the file is included, and then in every directory.
+What they mean depends on the branch that is checked out there. `stw` reads the files on each
+use. An older `stw` refuses to flash with a `stellwerk.toml` that has `[boards]`: update it first.
+
+A name has lowercase letters, digits, `-` and `_`, and starts with a letter. If a board has
+several names, all work, and `stw` shows the one from the first included file. A name for two
+different boards is an error; use the serial number, or give the board another name in your
+`config.toml`. If a name moves to another board, leases and places in line stay with the first.
 
 ## Install
 
@@ -136,7 +161,7 @@ or none; flash again.
 | `stw detach`, `stw attach` | Let go of a free board for other tools, or take it back |
 
 `stw` with no arguments prints every command with its flags. `<board>` is the USB
-serial number from `stw discover`. Durations are `Ns` or `Nm`. `stw` exits with 3 if
+serial number from `stw discover`, or a [name](#board-names). Durations are `Ns` or `Nm`. `stw` exits with 3 if
 the board is `busy`, also when the time limit of `--wait` is reached, and with 1 on any
 other error.
 `stellwerkd --attach manual` claims no board on its own; use `stw attach <board>`.
@@ -187,6 +212,13 @@ that partition.
 
 `an operation (flash, reset or serial write) is still running on this board, release it when that ends`:
 the lease stays as it was. Run `stw release` again once the operation has ended.
+
+`no board named "<name>" in <files>`: the message lists the names that `stw` knows, and the
+included files that do not exist. `stw discover` shows the serial number, which always works.
+
+`<name> is now <new>, but you have <old> by that name; release_board <old> first` (MCP): the
+name was moved to another board while the agent had a lease or a place in line on the first.
+Without either, it says `<name> is now <new>, it was <old>; call again if you mean <new>` once.
 
 ## License
 

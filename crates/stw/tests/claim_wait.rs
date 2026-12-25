@@ -18,11 +18,14 @@ const DEADLINE: Duration = Duration::from_secs(20);
 struct Daemon {
     fake: Fake,
     socket: PathBuf,
+    /// `$XDG_CONFIG_HOME`; not there unless a test writes names.
+    config: PathBuf,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir_all(&self.config);
     }
 }
 
@@ -45,7 +48,13 @@ async fn start() -> Daemon {
         false,
         stop,
     ));
-    let d = Daemon { fake, socket };
+    let config = socket.with_extension("config");
+    let _ = std::fs::remove_dir_all(&config);
+    let d = Daemon {
+        fake,
+        socket,
+        config,
+    };
     d.until("attached").await;
     d
 }
@@ -54,6 +63,7 @@ impl Daemon {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_stw"));
         c.args(args).env("STELLWERK_SOCKET", &self.socket);
+        c.env("XDG_CONFIG_HOME", &self.config);
         c.kill_on_drop(true);
         c
     }
@@ -237,6 +247,7 @@ impl Mcp {
 async fn sh(command: String) -> Output {
     let mut c = Command::new("sh");
     c.args(["-c", &command]).env_remove("STELLWERK_SOCKET");
+    c.env("XDG_CONFIG_HOME", "/nonexistent");
     c.current_dir("/").kill_on_drop(true);
     let o = tokio::time::timeout(DEADLINE, c.output()).await;
     o.expect("still waiting").unwrap()
@@ -374,4 +385,105 @@ async fn flash_with_only_the_elf() {
     assert!(e.starts_with("stw: no stellwerk.toml from "), "{e}");
     assert!(e.ends_with("; pass --bootloader and --partitions\n"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn names_work_and_a_token_stays_with_its_board() {
+    const OTHER: &str = "02:00:00:00:00:02";
+    let d = start().await;
+    let device = (OTHER.into(), 2, Behaviour::Ok);
+    d.fake.world().devices.push(device);
+    d.until(&format!("{OTHER}  esp32s3  attached")).await;
+    let discover = async || {
+        let o = d.stw(&["discover"]).await;
+        assert!(o.status.success(), "{o:?}");
+        [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap())
+    };
+    let plain = format!("{B}  esp32s3  attached  -\n{OTHER}  esp32s3  attached  -\n");
+    assert_eq!(discover().await, [&plain, ""]);
+
+    let file = d.config.join("stellwerk/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |text: &str| std::fs::write(&file, text).unwrap();
+    let name = |serial| write(&format!("[boards]\nsensor-board = \"{serial}\"\n"));
+    name(B);
+    let named = plain.replacen("-\n", "-  sensor-board\n", 1);
+    assert_eq!(discover().await, [&named, ""]);
+
+    let said = format!("stw: sensor-board is {B}\n");
+    let o = d.stw(&["claim", "--wait", "sensor-board"]).await;
+    assert_eq!(String::from_utf8(o.stderr).unwrap(), said);
+    let t = String::from_utf8(o.stdout).unwrap();
+    let t = t.trim_end();
+    let with_token = async |command: &str, board: &str| {
+        let o = d.stw(&[command, board, "--token", t]).await;
+        (o.status.code(), String::from_utf8(o.stderr).unwrap())
+    };
+    for command in ["renew", "reset"] {
+        assert_eq!(
+            with_token(command, "sensor-board").await,
+            (Some(0), said.clone())
+        );
+    }
+    let flash = [
+        "flash",
+        "sensor-board",
+        "--token",
+        t,
+        "/fw/app.elf",
+        "--bootloader",
+        "/fw/boot.bin",
+        "--partitions",
+        "/fw/table.csv",
+    ];
+    assert!(d.stw(&flash).await.status.success());
+    assert!(d.fake.world().flashed.take().is_some());
+
+    // The name moves: the token is for the first board, so nothing is flashed.
+    name(OTHER);
+    let o = d.stw(&flash).await;
+    assert_eq!(o.status.code(), Some(1));
+    let want = format!("stw: sensor-board is {OTHER}\nstw: no live lease for this token\n");
+    assert_eq!(String::from_utf8(o.stderr).unwrap(), want);
+    assert!(d.fake.world().flashed.is_none());
+
+    // A place in line stays with the board that the name meant.
+    name(B);
+    let mut waiter = d
+        .command(&["claim", "--wait", "sensor-board", "--holder", "waiter"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(waiter.stderr.take().unwrap()).lines();
+    for want in ["sensor-board is ", "place 1 in line"] {
+        let line = stderr.next_line().await.unwrap().unwrap();
+        assert!(line.contains(want), "{line}");
+    }
+    name(OTHER);
+    d.release(t).await;
+    assert!(waiter.wait().await.unwrap().success());
+    d.until(&format!("{B}  esp32s3  attached  held by waiter"))
+        .await;
+
+    // A broken file stops the names, not `discover` or a serial number.
+    write("broken");
+    let [out, err] = discover().await;
+    assert!(out.contains(OTHER) && !out.contains("sensor-board"));
+    let start = format!("stw: {}: TOML parse error", file.display());
+    assert!(err.starts_with(&start), "{err}");
+    let o = d.stw(&["claim", "sensor-board"]).await;
+    assert!(o.status.code() == Some(1) && o.stderr.starts_with(start.as_bytes()));
+    let o = d.stw(&["claim", OTHER]).await;
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+
+    // A missing include is only a warning.
+    write("[[include]]\npath = \"gone.toml\"\n");
+    let gone = file.with_file_name("gone.toml");
+    let want = format!(
+        "stw: warning: {}, included in {}, does not exist\n",
+        gone.display(),
+        file.display()
+    );
+    assert_eq!(discover().await[1], want);
 }

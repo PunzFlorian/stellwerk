@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use crate::client::{self, Client, Line};
 use crate::defaults;
 use crate::lease;
+use crate::names::{self, Config};
 
 /// A lease is released after this long without a tool call naming its board.
 pub const IDLE: Duration = Duration::from_secs(600);
@@ -59,16 +60,23 @@ struct Waiting {
     line: Line,
 }
 
+/// By the serial of the board, whatever the agent calls it.
 #[derive(Default)]
 struct Leases {
     held: HashMap<String, Held>,
     /// Why a lease ended without release_board; reported once on the next call.
     lost: HashMap<String, String>,
+    /// What the agent called each board when it last claimed it. Counts only while the
+    /// board is held or waited for.
+    claimed_as: HashMap<String, String>,
+    /// The board that each name meant when the agent last used or listed it, by name.
+    named: HashMap<String, String>,
 }
 
 #[derive(Clone)]
 pub struct Server {
     c: Client,
+    config: Config,
     holder: String,
     idle: Duration,
     pub turn_secs: u64,
@@ -84,13 +92,13 @@ pub struct Server {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Board {
-    /// The board's USB serial, as list_boards shows it.
+    /// The board's name or USB serial (`id`), as list_boards shows them.
     board: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Claim {
-    /// The board's USB serial, as list_boards shows it.
+    /// The board's name or USB serial (`id`), as list_boards shows them.
     board: String,
     /// What the board is used for; shown to others who find it busy.
     purpose: String,
@@ -104,7 +112,7 @@ struct Claim {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Flash {
-    /// The board's USB serial, as list_boards shows it.
+    /// The board's name or USB serial (`id`), as list_boards shows them.
     board: String,
     /// Absolute path of the application ELF.
     elf: PathBuf,
@@ -121,7 +129,7 @@ struct Flash {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Read {
-    /// The board's USB serial, as list_boards shows it.
+    /// The board's name or USB serial (`id`), as list_boards shows them.
     board: String,
     /// Offset to read from: `next` of the previous read, or `serial_since` of reset or
     /// flash. Default: the oldest buffered byte.
@@ -134,7 +142,7 @@ struct Read {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Write {
-    /// The board's USB serial, as list_boards shows it.
+    /// The board's name or USB serial (`id`), as list_boards shows them.
     board: String,
     /// Text sent as it is; add "\n" to end a console line.
     data: String,
@@ -144,9 +152,10 @@ struct Write {
 impl Server {
     /// Others who find a board busy see `holder` with the process id, which tells
     /// sessions of one user apart.
-    pub fn new(c: Client, holder: &str, idle: Duration) -> Self {
+    pub fn new(c: Client, config: Config, holder: &str, idle: Duration) -> Self {
         Self {
             c,
+            config,
             holder: format!("{holder} (mcp {})", std::process::id()),
             idle,
             turn_secs: TURN_SECS,
@@ -156,17 +165,26 @@ impl Server {
         }
     }
 
-    /// List connected boards with their state and lease. claimed_here is true for
+    /// List connected boards with their state, their lease and their name, if they have
+    /// one. The other tools take the name or the `id`. claimed_here is true for
     /// boards this server holds a lease on.
     #[tool(annotations(read_only_hint = true))]
     async fn list_boards(&self) -> ToolResult {
         let boards = self.c.boards().await.map_err(api)?;
-        let held = &self.leases.lock().unwrap().held;
+        let names = self.config.load().unwrap_or_else(|e| {
+            eprintln!("stw mcp: {e}");
+            Default::default()
+        });
+        let l = &mut *self.leases.lock().unwrap();
         let boards: Vec<_> = boards
             .into_iter()
             .map(|b| {
                 let mut v = json!(b);
-                v["claimed_here"] = held.contains_key(&b.id).into();
+                v["claimed_here"] = l.held.contains_key(&b.id).into();
+                if let Some(name) = names.shown(&b.id) {
+                    v["name"] = name.into();
+                    l.named.insert(name.into(), b.id);
+                }
                 v
             })
             .collect();
@@ -184,8 +202,11 @@ impl Server {
     /// then held for you for 2 minutes; call claim_board again to take it, or
     /// release_board to give it up. Claiming again before your turn only shows your place.
     #[tool]
-    async fn claim_board(&self, Parameters(a): Parameters<Claim>) -> ToolResult {
+    async fn claim_board(&self, Parameters(mut a): Parameters<Claim>) -> ToolResult {
+        let board = self.serial(&a.board).await?;
+        let given = std::mem::replace(&mut a.board, board.clone());
         let mut waits = self.claiming.lock().await;
+        self.leases.lock().unwrap().claimed_as.insert(board, given);
         let turn = match waits.get_mut(&a.board) {
             Some(w) => {
                 if let Ok(s) = self.c.wait(&w.id).await
@@ -206,7 +227,7 @@ impl Server {
                             "wait_lost",
                             format!(
                                 "your place in line for {} is gone: {e}; claim_board again",
-                                a.board
+                                self.config.label(&a.board)
                             ),
                         ));
                     }
@@ -231,7 +252,7 @@ impl Server {
                         "already_claimed",
                         format!(
                             "{} is claimed here with public output; release_board first to claim it private",
-                            a.board
+                            self.config.label(&a.board)
                         ),
                     ));
                 }
@@ -247,7 +268,7 @@ impl Server {
                 "turn_passed",
                 format!(
                     "your turn on {} has passed; claim_board again to join the line",
-                    a.board
+                    self.config.label(&a.board)
                 ),
             ));
         }
@@ -290,7 +311,8 @@ impl Server {
     /// flash, reset or serial write; the lease stays, so call it again afterwards. If you
     /// wait for the board, this leaves the line or gives up your turn.
     #[tool]
-    async fn release_board(&self, Parameters(a): Parameters<Board>) -> ToolResult {
+    async fn release_board(&self, Parameters(mut a): Parameters<Board>) -> ToolResult {
+        a.board = self.serial(&a.board).await?;
         let mut waits = self.claiming.lock().await;
         if let Some(w) = waits.remove(&a.board) {
             drop(w.line);
@@ -322,7 +344,8 @@ impl Server {
     /// one, says what happened to the board's choice of OTA slot. Refused with code
     /// `would_not_start`, with nothing written, if the bootloader would start another app.
     #[tool(annotations(destructive_hint = true))]
-    async fn flash(&self, Parameters(a): Parameters<Flash>) -> ToolResult {
+    async fn flash(&self, Parameters(mut a): Parameters<Flash>) -> ToolResult {
+        a.board = self.serial(&a.board).await?;
         let given = [
             Some(&a.elf),
             a.bootloader.as_ref(),
@@ -365,7 +388,8 @@ impl Server {
     /// Reset a claimed board. Read its boot output with serial_read from the returned
     /// serial_since.
     #[tool(annotations(destructive_hint = true))]
-    async fn reset(&self, Parameters(a): Parameters<Board>) -> ToolResult {
+    async fn reset(&self, Parameters(mut a): Parameters<Board>) -> ToolResult {
+        a.board = self.serial(&a.board).await?;
         let t = self.need(&a.board)?;
         let since = self.serial_end(&a.board, &t).await?;
         self.c.reset(&a.board, &t).await.map_err(api)?;
@@ -377,7 +401,8 @@ impl Server {
     /// counts bytes after `since` that are no longer buffered. Works without a claim
     /// unless another holder made the output private.
     #[tool(annotations(read_only_hint = true))]
-    async fn serial_read(&self, Parameters(a): Parameters<Read>) -> ToolResult {
+    async fn serial_read(&self, Parameters(mut a): Parameters<Read>) -> ToolResult {
+        a.board = self.serial(&a.board).await?;
         let token = self.token(&a.board)?;
         let max = a.max_bytes.unwrap_or(MAX_BYTES);
         if max == 0 || max > MAX_MAX_BYTES {
@@ -404,7 +429,8 @@ impl Server {
 
     /// Send text to a claimed board's serial input.
     #[tool]
-    async fn serial_write(&self, Parameters(a): Parameters<Write>) -> ToolResult {
+    async fn serial_write(&self, Parameters(mut a): Parameters<Write>) -> ToolResult {
+        a.board = self.serial(&a.board).await?;
         let t = self.need(&a.board)?;
         let n = a.data.len();
         self.c
@@ -424,6 +450,42 @@ impl ServerHandler for Server {
 }
 
 impl Server {
+    /// The serial number of `board`, which is one or a name. If a name has moved to another
+    /// board, the agent may not mean that one. So it is refused while the agent has the
+    /// first board by that name, and otherwise once.
+    async fn serial(&self, board: &str) -> Result<String, String> {
+        if names::is_serial(board) {
+            return Ok(board.into());
+        }
+        let names = self.config.load().map_err(|e| err("bad_request", e))?;
+        let new = names.serial(board).map_err(|e| err("bad_request", e))?;
+        let (before, others) = {
+            let mut l = self.leases.lock().unwrap();
+            let before = l.named.insert(board.into(), new.into());
+            let others = l.claimed_as.iter();
+            let others = others.filter(|(id, name)| *name == board && *id != new);
+            (before, others.map(|(id, _)| id.clone()).collect::<Vec<_>>())
+        };
+        for old in others {
+            let waits = self.claiming.lock().await.contains_key(&old);
+            if waits || self.leases.lock().unwrap().held.contains_key(&old) {
+                return Err(err(
+                    "name_moved",
+                    format!(
+                        "{board} is now {new}, but you have {old} by that name; release_board {old} first"
+                    ),
+                ));
+            }
+        }
+        match before {
+            Some(old) if old != new => Err(err(
+                "name_moved",
+                format!("{board} is now {new}, it was {old}; call again if you mean {new}"),
+            )),
+            _ => Ok(new.into()),
+        }
+    }
+
     /// The token of this server's lease on `board`, if any; marks the board used. A
     /// lease that ended without release_board is an error, once.
     fn token(&self, board: &str) -> Result<Option<String>, String> {
@@ -435,7 +497,10 @@ impl Server {
         match l.lost.remove(board) {
             Some(why) => Err(err(
                 "lease_lost",
-                format!("lease on {board} {why}; claim_board again"),
+                format!(
+                    "lease on {} {why}; claim_board again",
+                    self.config.label(board)
+                ),
             )),
             None => Ok(None),
         }
@@ -445,7 +510,10 @@ impl Server {
         self.token(board)?.ok_or_else(|| {
             err(
                 "not_claimed",
-                format!("no lease on {board} here; claim_board first"),
+                format!(
+                    "no lease on {} here; claim_board first",
+                    self.config.label(board)
+                ),
             )
         })
     }
@@ -572,8 +640,8 @@ impl Server {
 
 /// Serve MCP on stdin/stdout until stdin closes, SIGTERM or Ctrl-C; then release
 /// every lease and exit the process.
-pub async fn run(c: Client, holder: &str) -> ! {
-    let s = Server::new(c, holder, IDLE);
+pub async fn run(c: Client, holder: &str, config: Config) -> ! {
+    let s = Server::new(c, config, holder, IDLE);
     let serve = async {
         let mut term = signal(SignalKind::terminate())?;
         let service = s.clone().serve(rmcp::transport::stdio());
