@@ -238,8 +238,9 @@ impl Esp32Board {
 /// The steps of a flash that touch the chip, so tests can run without one.
 trait Chip {
     fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]>;
-    /// Write `image`, and clear the `otadata` at `clear` with it.
-    fn write(&mut self, image: &IdfImage, clear: Option<u32>) -> Result<()>;
+    /// Write `image`, whose partition table has to be `table`, and clear the `otadata` at
+    /// `clear` with it.
+    fn write(&mut self, image: &IdfImage, table: &[u8], clear: Option<u32>) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
 }
 
@@ -249,7 +250,10 @@ fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed
     use otadata::Plan;
     let at = otadata::find(table);
     let entries = match at {
-        Some(at) => chip.read_otadata(at)?,
+        Some(at) => {
+            let read = chip.read_otadata(at);
+            or_restart(chip, read)?
+        }
         None => otadata::EMPTY,
     };
     let (clear, note) = match otadata::plan(table, &image.app_partition, &entries)? {
@@ -262,9 +266,18 @@ fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage) -> Result<Flashed
             return Ok(Flashed::Refused(why));
         }
     };
-    chip.write(image, clear)?;
+    chip.write(image, table, clear)?;
     chip.reset()?;
     Ok(Flashed::Done(note))
+}
+
+/// For steps that stop the app but write nothing: if one fails, the old app runs again.
+fn or_restart<T>(chip: &mut impl Chip, step: Result<T>) -> Result<T> {
+    if step.is_err() {
+        // The error of the step says more than one of the reset.
+        let _ = chip.reset();
+    }
+    step
 }
 
 impl Chip for Session {
@@ -297,17 +310,38 @@ impl Chip for Session {
         Ok(entries)
     }
 
-    fn write(&mut self, image: &IdfImage, clear: Option<u32>) -> Result<()> {
-        let mut staged = flashing::build_loader(self, &image.elf, loader(image), None)?;
-        if let Some(at) = clear {
-            clear_otadata(&mut staged, at)?;
-        }
-        Ok(staged.commit(self, options())?)
+    fn write(&mut self, image: &IdfImage, table: &[u8], clear: Option<u32>) -> Result<()> {
+        let staged = stage(self, image, table, clear);
+        Ok(or_restart(self, staged)?.commit(self, options())?)
     }
 
     fn reset(&mut self) -> Result<()> {
         Ok(self.core(0)?.reset()?)
     }
+}
+
+/// Everything a flash writes. Writes nothing yet, but stops the app.
+fn stage(
+    session: &mut Session,
+    image: &IdfImage,
+    table: &[u8],
+    clear: Option<u32>,
+) -> Result<FlashLoader> {
+    let mut staged = flashing::build_loader(session, &image.elf, loader(image), None)?;
+    check_table(&staged, table)?;
+    if let Some(at) = clear {
+        clear_otadata(&mut staged, at)?;
+    }
+    Ok(staged)
+}
+
+/// probe-rs read the partition table file again. With another table, `otadata` may be
+/// elsewhere, and clearing it could wipe NVS.
+fn check_table(staged: &FlashLoader, table: &[u8]) -> Result<()> {
+    if staged.data().any(|(_, d)| d.ends_with(table)) {
+        return Ok(());
+    }
+    Err("the partition table file changed during the flash; nothing written".into())
 }
 
 /// With the image, not after it: `otadata` is usually in the first 64 KiB, and this way
@@ -649,15 +683,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Records the steps of a flash.
+    /// Records the steps of a flash. Reading fails if the first entry is [`BROKEN`].
     struct Log([otadata::Entry; 2], Vec<String>);
+
+    const BROKEN: otadata::Entry = [0xee; 32];
 
     impl Chip for Log {
         fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]> {
             self.1.push(format!("read {at:#x}"));
+            if self.0[0] == BROKEN {
+                return Err("broken".into());
+            }
             Ok(self.0)
         }
-        fn write(&mut self, _: &IdfImage, clear: Option<u32>) -> Result<()> {
+        fn write(&mut self, _: &IdfImage, _: &[u8], clear: Option<u32>) -> Result<()> {
             self.1.push(format!("write, clear {clear:x?}"));
             Ok(())
         }
@@ -670,7 +709,7 @@ mod tests {
     #[test]
     fn flash_steps() {
         use otadata::tests::{entry, table, two_slots};
-        let run = |table: &[u8], target: &str, entries| {
+        let try_run = |table: &[u8], target: &str, entries| {
             let image = IdfImage {
                 elf: "/fw/app.elf".into(),
                 bootloader: "/fw/boot.bin".into(),
@@ -678,8 +717,12 @@ mod tests {
                 app_partition: target.into(),
             };
             let mut chip = Log(entries, vec![]);
-            let r = flash(&mut chip, table, &image).unwrap();
+            let r = flash(&mut chip, table, &image);
             (r, chip.1.join("; "))
+        };
+        let run = |table: &[u8], target: &str, entries| {
+            let (r, log) = try_run(table, target, entries);
+            (r.unwrap(), log)
         };
         let ota_1 = [otadata::EMPTY[0], entry(2, 2)];
 
@@ -698,6 +741,11 @@ mod tests {
         // Refused: nothing is written, and the old app runs again.
         let (r, log) = run(&two_slots(), "ota_1", otadata::EMPTY);
         assert!(matches!(r, Flashed::Refused(_)));
+        assert_eq!(log, "read 0xd000; reset");
+
+        // The read failed: the same.
+        let (r, log) = try_run(&two_slots(), "ota_0", [BROKEN; 2]);
+        assert_eq!(r.unwrap_err().to_string(), "broken");
         assert_eq!(log, "read 0xd000; reset");
 
         // Without otadata there is nothing to read.
@@ -729,6 +777,19 @@ mod tests {
         assert_eq!(ranges, [(0x8000, 0xc00), (0xd000, 0x2000), (0x10000, 64)]);
         assert!(data[&0xd000].iter().all(|b| *b == 0xff));
         assert!(options().keep_unwritten_bytes);
+    }
+
+    #[test]
+    fn another_table_is_an_error() {
+        probe_rs_espressif::register_plugin();
+        let registry = probe_rs::config::Registry::from_builtin_families();
+        let target = registry.get_target_by_name("esp32s3").unwrap();
+        let mut staged = target.flash_loader();
+        staged.add_data(0x0, &[3; 0x100]).unwrap();
+        staged.add_data(0x8000, &[1; 0xc00]).unwrap();
+        staged.add_data(0x10000, &[2; 64]).unwrap();
+        check_table(&staged, &[1; 0xc00]).unwrap();
+        assert!(check_table(&staged, &[4; 0xc00]).is_err());
     }
 
     #[test]
