@@ -540,6 +540,8 @@ impl Server {
                 if let Err(e) = c.release(&board, &h.token).await {
                     eprintln!("stw mcp: release {board}: {e}");
                 }
+                // Only now: closing the line of a lease not renewed yet ends the lease.
+                drop(h);
             });
         }
         let _ = tokio::time::timeout(RELEASE_ALL, set.join_all()).await;

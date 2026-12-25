@@ -172,7 +172,7 @@ async fn killed_at_the_grant_frees_the_board() {
 
 /// `stw mcp` as a process, initialized.
 struct Mcp {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
 }
@@ -183,12 +183,13 @@ impl Mcp {
         let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut m = Mcp {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
-            _child: child,
+            child,
         };
         let init = json!({
             "protocolVersion": "2025-11-25",
@@ -271,4 +272,19 @@ async fn stw_wait_ends_when_it_is_the_agents_turn() {
     assert!(o.stdout.is_empty());
     let want = "stw: no such wait: the place in line is gone, or the id is wrong\n";
     assert_eq!(String::from_utf8(o.stderr).unwrap(), want);
+}
+
+#[tokio::test]
+async fn mcp_session_that_ends_right_after_a_claim_reports_nothing() {
+    let d = start().await;
+    // More than once, as the first renew may win the race.
+    for _ in 0..10 {
+        let mut m = Mcp::start(&d).await;
+        let claim = json!({"board": B, "purpose": "test fix", "wait": true});
+        assert_eq!(m.call("claim_board", claim).await["board"], B);
+        drop(m.stdin);
+        let o = m.child.wait_with_output().await.unwrap();
+        assert_eq!(String::from_utf8(o.stderr).unwrap(), "");
+        d.until("attached  -").await;
+    }
 }
