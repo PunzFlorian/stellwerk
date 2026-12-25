@@ -236,7 +236,7 @@ fn fake(log: Log) -> Router {
                 |h: HeaderMap, Json(req): Json<proto::FlashRequest>| async move {
                     if !authed(&h) {
                         err(StatusCode::FORBIDDEN, "not_held", None)
-                    } else if req.elf.is_absolute() && req.app_partition == "factory" {
+                    } else if req.elf.is_absolute() && req.app_partition.as_deref() == Some("factory") {
                         StatusCode::NO_CONTENT.into_response()
                     } else {
                         err(StatusCode::BAD_REQUEST, "bad_request", None)
@@ -332,7 +332,7 @@ async fn client_against_fake_daemon() {
         elf: absolute("fw.elf").unwrap(),
         bootloader: absolute("b.bin").unwrap(),
         partition_table: absolute("p.csv").unwrap(),
-        app_partition: "factory".into(),
+        app_partition: Some("factory".into()),
     };
     c.flash(ID, TOKEN, &flash).await.unwrap();
     assert_eq!(

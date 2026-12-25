@@ -125,7 +125,9 @@ pub struct FlashRequest {
     pub elf: PathBuf,
     pub bootloader: PathBuf,
     pub partition_table: PathBuf,
-    pub app_partition: String,
+    /// Default: `factory`, or `ota_0` if the partition table has no factory partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_partition: Option<String>,
 }
 
 /// The answer to a flash that the caller should know something about; without a note the

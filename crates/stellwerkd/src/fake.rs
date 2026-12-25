@@ -6,6 +6,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use stellwerk_proto::FlashRequest;
+
 use crate::Timing;
 use crate::hw::{AttachError, Board, Flashed, Hw, IdfImage, Result};
 
@@ -35,6 +37,8 @@ pub struct World {
     pub devices: Vec<(String, u32, Behaviour)>,
     pub attaches: u32,
     pub log: Vec<String>,
+    /// The last image written.
+    pub flashed: Option<FlashRequest>,
     /// Bytes the board will "send" on its serial port.
     pub input: VecDeque<u8>,
     /// The next flash is refused for a bad file.
@@ -144,6 +148,12 @@ impl Board for FakeBoard {
             return Ok(Flashed::Refused(why));
         }
         w.log.push(format!("flash {}", image.elf.display()));
+        w.flashed = Some(FlashRequest {
+            elf: image.elf.clone(),
+            bootloader: image.bootloader.clone(),
+            partition_table: image.partition_table.clone(),
+            app_partition: image.app_partition.clone(),
+        });
         Ok(Flashed::Done(w.flash_note.take()))
     }
 

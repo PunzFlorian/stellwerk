@@ -74,6 +74,23 @@ pub fn app(table: &[u8], name: &str) -> Result<u8> {
         .ok_or_else(|| Error::from(format!("{name} is not an app partition")))
 }
 
+/// The subtype of the app that starts without `otadata`.
+fn default(table: &[u8]) -> u8 {
+    match partitions(table).any(|p| p.is(APP, FACTORY)) {
+        true => FACTORY,
+        false => OTA_0,
+    }
+}
+
+/// The name of the app partition that starts without `otadata`.
+pub fn default_app(table: &[u8]) -> Result<String> {
+    let subtype = default(table);
+    let p = partitions(table).find(|p| p.is(APP, subtype));
+    p.map(|p| p.name()).ok_or_else(|| {
+        "no factory or ota_0 partition in the partition table; name an app partition".into()
+    })
+}
+
 /// What to do to flash the app partition `target`, with `otadata` as it is on the board.
 pub fn plan(table: &[u8], target: &str, otadata: &[Entry; 2]) -> Result<Plan> {
     let app = app(table, target)?;
@@ -81,10 +98,7 @@ pub fn plan(table: &[u8], target: &str, otadata: &[Entry; 2]) -> Result<Plan> {
         let p = partitions(table).find(|p| p.is(APP, subtype));
         p.map_or_else(|| format!("ota_{}", subtype - OTA_0), |p| p.name())
     };
-    let default = match partitions(table).any(|p| p.is(APP, FACTORY)) {
-        true => FACTORY,
-        false => OTA_0,
-    };
+    let default = default(table);
     let slots = partitions(table).filter(|p| p.0[2] == APP && p.0[3] & 0xf0 == OTA_0);
     let slots = slots.count() as u32;
     let starts = |skip: &[u32]| {
@@ -207,6 +221,20 @@ pub(crate) mod tests {
             let e = app(&two_slots(), name).unwrap_err().to_string();
             assert_eq!(e, format!("{name} is not an app partition"));
         }
+    }
+
+    #[test]
+    fn default_app_goes_by_subtype() {
+        assert_eq!(default_app(&two_slots()).unwrap(), "ota_0");
+        assert_eq!(default_app(&with_factory()).unwrap(), "factory");
+        let named = [
+            (1, 2, 0x9000, "factory"),
+            (0, 0x11, 0x10000, "ota_1"),
+            (0, 0x10, 0x110000, "slot_a"),
+        ];
+        assert_eq!(default_app(&table(&named)).unwrap(), "slot_a");
+        let e = default_app(&table(&named[..2])).unwrap_err().to_string();
+        assert!(e.starts_with("no factory or ota_0 partition"), "{e}");
     }
 
     /// Every target with every kind of `otadata`: W write, ! write and warn, C clear,

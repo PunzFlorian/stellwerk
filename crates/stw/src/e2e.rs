@@ -193,7 +193,7 @@ fn image() -> proto::FlashRequest {
         elf: "/fw/app.elf".into(),
         bootloader: "/fw/bootloader.bin".into(),
         partition_table: "/fw/partitions.csv".into(),
-        app_partition: "factory".into(),
+        app_partition: Some("factory".into()),
     }
 }
 

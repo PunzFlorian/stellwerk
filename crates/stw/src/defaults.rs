@@ -1,0 +1,260 @@
+//! Project defaults for a flash, from `stellwerk.toml`.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use stellwerk_proto::FlashRequest;
+
+const NAME: &str = "stellwerk.toml";
+
+/// What to flash, as the caller gave it. Paths are absolute.
+pub struct Image {
+    pub elf: PathBuf,
+    pub bootloader: Option<PathBuf>,
+    pub partitions: Option<PathBuf>,
+    pub app_partition: Option<String>,
+}
+
+/// The contents of a `stellwerk.toml`. Paths are relative to it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Defaults {
+    bootloader: Option<PathBuf>,
+    partitions: Option<PathBuf>,
+}
+
+impl Image {
+    /// Take what is missing from the project's `stellwerk.toml`, and return that file if it
+    /// was needed. `names` is what the caller calls `bootloader` and `partitions`.
+    pub fn request(self, names: [&str; 2]) -> Result<(FlashRequest, Option<PathBuf>), String> {
+        let (bootloader, partition_table, file) = match (self.bootloader, self.partitions) {
+            (Some(b), Some(p)) => (b, p, None),
+            (b, p) => {
+                let missing = match (&b, &p) {
+                    (None, None) => names.join(" and "),
+                    (None, _) => names[0].into(),
+                    _ => names[1].into(),
+                };
+                let (file, d) = find(&self.elf, &missing)?;
+                let or = |given: Option<PathBuf>, default, key, name| match given {
+                    Some(path) => Ok(path),
+                    None => resolve(&file, default, key, name),
+                };
+                let b = or(b, d.bootloader, "bootloader", names[0])?;
+                let p = or(p, d.partitions, "partitions", names[1])?;
+                (b, p, Some(file))
+            }
+        };
+        let req = FlashRequest {
+            elf: self.elf,
+            bootloader,
+            partition_table,
+            app_partition: self.app_partition,
+        };
+        Ok((req, file))
+    }
+}
+
+/// The path `file` has for `key`. The daemon would not say where a wrong one came from.
+fn resolve(file: &Path, path: Option<PathBuf>, key: &str, name: &str) -> Result<PathBuf, String> {
+    let from = file.display();
+    let path = path.ok_or_else(|| format!("no {key} in {from}; add it or pass {name}"))?;
+    let path = file.with_file_name(path);
+    match path.metadata() {
+        Ok(_) => Ok(path),
+        Err(e) => Err(format!("{key} {} from {from}: {e}", path.display())),
+    }
+}
+
+/// The first `stellwerk.toml` from the directory of `elf` upward, not past a directory with
+/// a `.git`, which is a file in a linked worktree or a submodule.
+fn find(elf: &Path, missing: &str) -> Result<(PathBuf, Defaults), String> {
+    let dir = search_dir(elf).map_err(|e| format!("{}: {e}", elf.display()))?;
+    let mut last = &*dir;
+    for d in dir.ancestors() {
+        last = d;
+        let file = d.join(NAME);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                let defaults = toml::from_str(&text)
+                    .map_err(|e| format!("{}: {}", file.display(), e.to_string().trim_end()))?;
+                return Ok((file, defaults));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+        if d.join(".git").exists() {
+            break;
+        }
+    }
+    Err(format!(
+        "no {NAME} from {} up to {}; pass {missing}",
+        dir.display(),
+        last.display()
+    ))
+}
+
+/// The directory of `elf`, without `..`: above `a/../b` is not `a`. Symlinks after the last
+/// `..` stay, so a linked target directory still leads to its project.
+fn search_dir(elf: &Path) -> std::io::Result<PathBuf> {
+    let dir = elf.parent().unwrap_or(elf);
+    match dir.ancestors().find(|d| d.ends_with("..")) {
+        Some(up) => Ok(up.canonicalize()?.join(dir.strip_prefix(up).unwrap_or(dir))),
+        None => Ok(dir.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::*;
+
+    const NAMES: [&str; 2] = ["--bootloader", "--partitions"];
+
+    /// A directory for one test, removed at its end. Has a `.git`, so that a search never
+    /// leaves it.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(test: &str) -> Self {
+            let name = format!("stw-defaults-{test}-{}", std::process::id());
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
+            let _ = fs::remove_dir_all(&dir);
+            let d = Dir(dir);
+            d.file(".git/HEAD", "");
+            d
+        }
+
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        /// The `stellwerk.toml` for the ELF `elf`, or the error.
+        fn find(&self, elf: &str) -> Result<PathBuf, String> {
+            find(&self.0.join(elf), "--bootloader").map(|(file, _)| file)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn only_elf(elf: PathBuf) -> Image {
+        Image {
+            elf,
+            bootloader: None,
+            partitions: None,
+            app_partition: None,
+        }
+    }
+
+    #[test]
+    fn search_goes_up_to_the_repository() {
+        let d = Dir::new("search");
+        let root = d.file(NAME, "");
+        let inner = d.file("app/stellwerk.toml", "");
+        d.file("elsewhere/debug/a.elf", "");
+        assert_eq!(d.find("a.elf").unwrap(), root);
+        assert_eq!(d.find("lib/target/debug/a.elf").unwrap(), root);
+        assert_eq!(d.find("app/target/debug/a.elf").unwrap(), inner);
+
+        // Above `app/..` is not `app`.
+        assert_eq!(d.find("app/../elsewhere/debug/a.elf").unwrap(), root);
+        std::os::unix::fs::symlink(d.0.join("elsewhere"), d.0.join("app/linked")).unwrap();
+        assert_eq!(d.find("app/linked/debug/a.elf").unwrap(), inner);
+        assert_eq!(
+            d.find("elsewhere/../app/linked/debug/a.elf").unwrap(),
+            inner
+        );
+
+        // Another repository: `.git` is a directory, or a file in a linked worktree.
+        for (repo, git) in [("clone", ".git/HEAD"), ("worktree", ".git")] {
+            d.file(&format!("{repo}/{git}"), "gitdir: /elsewhere\n");
+            let top = d.0.join(repo);
+            let want = format!(
+                "no stellwerk.toml from {0}/target up to {0}; pass --bootloader",
+                top.display()
+            );
+            assert_eq!(d.find(&format!("{repo}/target/a.elf")).unwrap_err(), want);
+            let own = d.file(&format!("{repo}/stellwerk.toml"), "");
+            assert_eq!(d.find(&format!("{repo}/target/a.elf")).unwrap(), own);
+        }
+    }
+
+    #[test]
+    fn given_values_win() {
+        let d = Dir::new("given");
+        let elf = d.file("target/a.elf", "");
+        let boot = d.file("boot/b.bin", "");
+        let table = d.file("table.csv", "");
+        let text = "bootloader = \"boot/b.bin\"\npartitions = \"table.csv\"\n";
+        let file = d.file(NAME, text);
+
+        let (req, from) = only_elf(elf.clone()).request(NAMES).unwrap();
+        assert_eq!((&req.bootloader, &req.partition_table), (&boot, &table));
+        assert_eq!((req.app_partition, from), (None, Some(file.clone())));
+
+        // A default that is not used may be wrong.
+        fs::remove_file(&boot).unwrap();
+        let image = Image {
+            bootloader: Some("/fw/b.bin".into()),
+            ..only_elf(elf.clone())
+        };
+        let (req, from) = image.request(NAMES).unwrap();
+        assert_eq!(req.bootloader, Path::new("/fw/b.bin"));
+        assert_eq!((req.partition_table, from), (table, Some(file)));
+
+        // With everything given, not even a broken file matters.
+        d.file(NAME, "broken");
+        let image = Image {
+            elf: elf.clone(),
+            bootloader: Some("/fw/b.bin".into()),
+            partitions: Some("/fw/t.csv".into()),
+            app_partition: Some("ota_1".into()),
+        };
+        let (req, from) = image.request(NAMES).unwrap();
+        let want = json!({"elf": elf, "bootloader": "/fw/b.bin",
+                          "partition_table": "/fw/t.csv", "app_partition": "ota_1"});
+        assert_eq!((serde_json::to_value(req).unwrap(), from), (want, None));
+    }
+
+    #[test]
+    fn errors_name_the_value_and_the_file() {
+        let d = Dir::new("errors");
+        let dir = d.0.display();
+        let elf = d.file("a.elf", "");
+        let error = || only_elf(elf.clone()).request(NAMES).unwrap_err();
+        let want = format!("no stellwerk.toml from {dir} up to {dir}; pass ");
+        assert_eq!(error(), want + "--bootloader and --partitions");
+
+        d.file(NAME, "");
+        let want = format!("no bootloader in {dir}/stellwerk.toml; add it or pass --bootloader");
+        assert_eq!(error(), want);
+        d.file(NAME, "bootloader = \"b.bin\"");
+        let want = format!("bootloader {dir}/b.bin from {dir}/stellwerk.toml: No such file");
+        assert!(error().starts_with(&want), "{}", error());
+        d.file("b.bin", "");
+        let want = format!("no partitions in {dir}/stellwerk.toml; add it or pass --partitions");
+        assert_eq!(error(), want);
+
+        for (text, want) in [
+            ("bootloader = 3", "expected path string"),
+            ("app_partition = \"ota_0\"", "unknown field `app_partition`"),
+            ("bootloader = b.bin", "string values must be quoted"),
+        ] {
+            d.file(NAME, text);
+            let e = error();
+            let start = format!("{dir}/stellwerk.toml: TOML parse error at line 1, column ");
+            assert!(e.starts_with(&start) && e.contains(want), "{e}");
+        }
+    }
+}

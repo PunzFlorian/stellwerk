@@ -311,6 +311,10 @@ async fn flash_prints_the_note_or_the_refusal() {
         assert_eq!(String::from_utf8(o.stderr).unwrap(), stderr);
     };
     flash(0, "").await;
+    let want = json!({"elf": "/fw/app.elf", "bootloader": "/fw/boot.bin",
+                      "partition_table": "/fw/table.csv", "app_partition": "ota_0"});
+    let flashed = d.fake.world().flashed.take();
+    assert_eq!(serde_json::to_value(flashed).unwrap(), want);
     for note in ["otadata selected ota_1; cleared it", "warning: otadata"] {
         d.fake.world().flash_note = Some(note.into());
         flash(0, &format!("stw: {note}\n")).await;
@@ -318,4 +322,56 @@ async fn flash_prints_the_note_or_the_refusal() {
     d.fake.world().refuse_flash = Some("ota_1 would start".into());
     let refused = "stw: nothing written, board restarted: ota_1 would start\n";
     flash(1, refused).await;
+}
+
+#[tokio::test]
+async fn flash_with_only_the_elf() {
+    let d = start().await;
+    let name = format!("stw-flash-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(dir.join("target")).unwrap();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let (elf, file) = (dir.join("target/app.elf"), dir.join("stellwerk.toml"));
+    let elf = elf.to_str().unwrap();
+    std::fs::write(dir.join("boot.bin"), "").unwrap();
+    std::fs::write(dir.join("table.csv"), "").unwrap();
+    let toml = "bootloader = \"boot.bin\"\npartitions = \"table.csv\"\n";
+    std::fs::write(&file, toml).unwrap();
+    let mut want = json!({"elf": elf, "bootloader": dir.join("boot.bin"),
+                          "partition_table": dir.join("table.csv")});
+    let flashed = || serde_json::to_value(d.fake.world().flashed.take()).unwrap();
+
+    let t = d.claim(&[]).await;
+    let o = d.stw(&["flash", B, "--token", &t, elf]).await;
+    assert!(o.status.success() && o.stdout.is_empty(), "{o:?}");
+    let used = format!("stw: defaults from {}\n", file.display());
+    assert_eq!(String::from_utf8(o.stderr).unwrap(), used);
+    assert_eq!(flashed(), want);
+    d.release(&t).await;
+
+    let mut m = Mcp::start(&d).await;
+    m.call("claim_board", json!({"board": B, "purpose": "test fix"}))
+        .await;
+    let r = m.call("flash", json!({"board": B, "elf": elf})).await;
+    assert_eq!(r["defaults_from"], json!(file));
+    assert_eq!(flashed(), want);
+    // What is given wins.
+    let args = json!({"board": B, "elf": elf, "bootloader": "/fw/boot.bin",
+                      "app_partition": "ota_1"});
+    m.call("flash", args).await;
+    want["bootloader"] = "/fw/boot.bin".into();
+    want["app_partition"] = "ota_1".into();
+    assert_eq!(flashed(), want);
+    std::fs::remove_file(&file).unwrap();
+    let args = json!({"board": B, "elf": elf, "bootloader": "/fw/boot.bin",
+                      "partition_table": "/fw/table.csv"});
+    let r = m.call("flash", args).await;
+    assert_eq!(r.get("defaults_from"), None);
+
+    let o = d.stw(&["flash", B, "--token", &t, elf]).await;
+    assert_eq!(o.status.code(), Some(1));
+    let e = String::from_utf8(o.stderr).unwrap();
+    assert!(e.starts_with("stw: no stellwerk.toml from "), "{e}");
+    assert!(e.ends_with("; pass --bootloader and --partitions\n"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
