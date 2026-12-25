@@ -1,7 +1,8 @@
 //! Project defaults for a flash, from `stellwerk.toml`.
 
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, Metadata};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -71,29 +72,17 @@ fn resolve(file: &Path, path: Option<PathBuf>, key: &str, name: &str) -> Result<
 }
 
 /// The first `stellwerk.toml` from the directory of `elf` upward, not past a directory with
-/// a `.git`, which is a file in a linked worktree or a submodule. It has to belong to `user`
-/// or root: in a shared directory such as `/tmp`, anyone could put one.
+/// a `.git`, which is a file in a linked worktree or a submodule.
 fn find(elf: &Path, missing: &str, user: u32) -> Result<(PathBuf, Defaults), String> {
     let dir = search_dir(elf).map_err(|e| format!("{}: {e}", elf.display()))?;
     let mut last = &*dir;
     for d in dir.ancestors() {
         last = d;
         let file = d.join(NAME);
-        match std::fs::read_to_string(&file) {
-            Ok(text) => {
-                // Of a symlink, its own owner counts: paths are relative to where it is.
-                let owner = file.symlink_metadata().map(|m| m.uid());
-                let owner = owner.map_err(|e| format!("{}: {e}", file.display()))?;
-                if ![user, 0].contains(&owner) {
-                    let file = file.display();
-                    return Err(format!("{file} belongs to another user; pass {missing}"));
-                }
-                let defaults = toml::from_str(&text)
-                    .map_err(|e| format!("{}: {}", file.display(), e.to_string().trim_end()))?;
-                return Ok((file, defaults));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", file.display())),
+        if let Some(text) = read(&file, missing, user)? {
+            let defaults = toml::from_str(&text)
+                .map_err(|e| format!("{}: {}", file.display(), e.to_string().trim_end()))?;
+            return Ok((file, defaults));
         }
         if d.join(".git").exists() {
             break;
@@ -106,9 +95,38 @@ fn find(elf: &Path, missing: &str, user: u32) -> Result<(PathBuf, Defaults), Str
     ))
 }
 
+/// The text of `file`, if there is one. It has to belong to `user` or root: in a shared
+/// directory such as `/tmp`, anyone could put one.
+fn read(file: &Path, missing: &str, user: u32) -> Result<Option<String>, String> {
+    let name = file.display();
+    let error = |e: io::Error| format!("{name}: {e}");
+    let check = |m: &Metadata| match [user, 0].contains(&m.uid()) {
+        true => Ok(()),
+        false => Err(format!("{name} belongs to another user; pass {missing}")),
+    };
+    // Before opening it. Of a symlink, the link itself: paths are relative to where it is.
+    match file.symlink_metadata() {
+        Ok(m) => check(&m)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    }
+    // It may have been replaced since. Opening a FIFO would wait for a writer.
+    let mut options = File::options();
+    let opened = options.read(true).custom_flags(libc::O_NONBLOCK).open(file);
+    let mut opened = opened.map_err(error)?;
+    let m = opened.metadata().map_err(error)?;
+    check(&m)?;
+    if !m.is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    let mut text = String::new();
+    opened.read_to_string(&mut text).map_err(error)?;
+    Ok(Some(text))
+}
+
 /// The directory of `elf`, without `..`: above `a/../b` is not `a`. Symlinks after the last
 /// `..` stay, so a linked target directory still leads to its project.
-fn search_dir(elf: &Path) -> std::io::Result<PathBuf> {
+fn search_dir(elf: &Path) -> io::Result<PathBuf> {
     let dir = elf.parent().unwrap_or(elf);
     match dir.ancestors().find(|d| d.ends_with("..")) {
         Some(up) => Ok(up.canonicalize()?.join(dir.strip_prefix(up).unwrap_or(dir))),
@@ -119,6 +137,7 @@ fn search_dir(elf: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     use serde_json::json;
 
@@ -220,11 +239,22 @@ mod tests {
         );
         assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
 
+        // Refused before it is opened: one that cannot be read, and a FIFO without a writer.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o0)).unwrap();
+        assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
+        fs::remove_file(&file).unwrap();
+        let mkfifo = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(mkfifo.unwrap().success());
+        assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
+        let e = d.find_as("a.elf", me).unwrap_err();
+        assert!(e.ends_with("is not a regular file"), "{e}");
+
         // A link to a file of root, which alone would be accepted.
         fs::remove_file(&file).unwrap();
-        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
-        assert_eq!(d.find_as("a.elf", me).unwrap(), file);
+        std::os::unix::fs::symlink("/etc/hosts", &file).unwrap();
         assert_eq!(d.find_as("a.elf", me + 1).unwrap_err(), want);
+        let e = d.find_as("a.elf", me).unwrap_err();
+        assert!(e.contains("TOML parse error"), "{e}");
     }
 
     #[test]
