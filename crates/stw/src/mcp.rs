@@ -30,7 +30,7 @@ use crate::lease;
 pub const IDLE: Duration = Duration::from_secs(600);
 /// How long a board is held for an agent whose turn has come.
 const TURN_SECS: u64 = 120;
-/// Longest claim_board waits for an event the daemon has already sent.
+/// Longest a tool waits for what the daemon does at once: send an event, end a wait.
 const EVENT: Duration = Duration::from_secs(5);
 /// TTL set before a flash: the daemon wants at least 60 s left when one starts.
 const FLASH_TTL_SECS: u64 = 120;
@@ -71,6 +71,9 @@ pub struct Server {
     holder: String,
     idle: Duration,
     pub turn_secs: u64,
+    /// This program, for the `stw wait` command. Read once at the start: on Linux, the
+    /// path is wrong after the file was replaced by a new installation.
+    stw: PathBuf,
     leases: Arc<Mutex<Leases>>,
     /// The boards the agent waits for. Locked across claim_board and release_board, so
     /// tool calls sent at the same time do not find this server's own lease busy; not
@@ -143,6 +146,7 @@ impl Server {
             holder: format!("{holder} (mcp {})", std::process::id()),
             idle,
             turn_secs: TURN_SECS,
+            stw: std::env::current_exe().unwrap_or_else(|_| "stw".into()),
             leases: Arc::default(),
             claiming: Arc::default(),
         }
@@ -284,7 +288,18 @@ impl Server {
     #[tool]
     async fn release_board(&self, Parameters(a): Parameters<Board>) -> ToolResult {
         let mut waits = self.claiming.lock().await;
-        if waits.remove(&a.board).is_some() {
+        if let Some(w) = waits.remove(&a.board) {
+            drop(w.line);
+            // The daemon frees the board when it sees the closed connection, and forgets
+            // the wait with it.
+            let freed = async {
+                while self.c.wait(&w.id).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            if tokio::time::timeout(EVENT, freed).await.is_err() {
+                return Err(err("no_answer", "stellwerkd did not answer in time".into()));
+            }
             return ok(json!({"released": a.board}));
         }
         let token = self.need(&a.board)?;
@@ -416,13 +431,12 @@ impl Server {
     /// The answer to claim_board while the agent is in line.
     fn waiting(&self, board: &str, wait: &str, place: usize, busy: ErrorBody) -> ToolResult {
         // Absolute, as the agent's shell may have another PATH, directory and environment.
-        let stw = std::env::current_exe().unwrap_or_else(|_| "stw".into());
         let socket = std::path::absolute(self.c.socket());
         let socket = socket.unwrap_or_else(|_| self.c.socket().into());
         let command = format!(
             "STELLWERK_SOCKET={} {} wait {wait}",
             quoted(&socket),
-            quoted(&stw)
+            quoted(&self.stw)
         );
         let turn = duration(Duration::from_secs(self.turn_secs));
         ok(json!({

@@ -960,12 +960,8 @@ async fn mcp_release_gives_up_the_place_or_the_turn() {
 
     let wait = mcp_wait(&mut m, 1).await;
     m.call("release_board", b.clone()).await.unwrap();
-    let gone = || async {
-        d.wait_state(&wait)
-            .await
-            .is_err_and(|e| e.code == "no_wait")
-    };
-    until(gone).await;
+    // Gone when the answer comes, so a new claim does not meet its own old place.
+    assert_eq!(d.wait_state(&wait).await.unwrap_err().code, "no_wait");
     let e = m.call("release_board", b.clone()).await.unwrap_err();
     assert_eq!(e["code"], "not_claimed");
 
@@ -977,7 +973,14 @@ async fn mcp_release_gives_up_the_place_or_the_turn() {
     still_waiting(&mut second).await;
     m.call("release_board", b).await.unwrap();
     let next = tokio::time::timeout(Duration::from_secs(2), turn(&mut second)).await;
-    next.expect("not at once").unwrap();
+    let t = next.expect("not at once").unwrap();
+
+    // Nobody else waits: free when the answer comes.
+    let wait = mcp_wait(&mut m, 1).await;
+    d.c.release(B, &t).await.unwrap();
+    d.until_granted(&wait).await;
+    m.call("release_board", json!({"board": B})).await.unwrap();
+    d.claim("holder", ReadPolicy::Public, 600).await.unwrap();
     m.close().await;
 }
 
