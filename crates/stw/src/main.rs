@@ -14,6 +14,7 @@ mod tests;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use stellwerk_proto::{self as proto, ClaimRequest, FlashRequest, ReadPolicy};
 
@@ -25,6 +26,7 @@ const USAGE: &str = "usage:
   stw detach <board>
   stw claim <board> [--ttl 10m] [--purpose <text>] [--private] [--holder <name>]
             [--wait [<duration>]]
+  stw wait <wait>
   stw renew <board> --token <t> [--ttl 10m]
   stw release <board> --token <t>
   stw flash <board> --token <t> <elf> --bootloader <bin> --partitions <csv> --app-partition <name>
@@ -34,7 +36,8 @@ const USAGE: &str = "usage:
 
 <board> is the USB serial from `stw discover`. Durations: Ns or Nm; --ttl at most 10m.
 claim prints the token. With --wait it waits in line for a busy board, without a duration for as
-long as it takes. mcp serves MCP on stdio. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
+long as it takes. mcp serves MCP on stdio. wait ends when it is the turn of an agent that waits
+over MCP; its claim_board names <wait>. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
 $TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if the board is busy, 1 on any other error.";
 
 /// Flags that take a value. `--private` takes none, `--wait` an optional duration.
@@ -47,6 +50,9 @@ const VALUE_FLAGS: &[&str] = &[
     "partitions",
     "app-partition",
 ];
+
+/// How often `stw wait` asks the daemon.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -96,6 +102,10 @@ async fn run(args: Vec<String>) -> Result<()> {
                     claim_waiting(&c, id, &req, limit).await?
                 }
             }
+        }
+        ["wait", id] => {
+            a.done()?;
+            println!("{}", wait(&c, id).await?);
         }
         ["renew", id] => {
             let ttl = parse_ttl(a.get("ttl").as_deref().unwrap_or("10m"))?;
@@ -154,7 +164,7 @@ async fn claim_waiting(
     let token = loop {
         match line.next().await? {
             proto::LineEvent::Granted(r) => break r.token,
-            proto::LineEvent::Waiting { place, busy } => {
+            proto::LineEvent::Waiting { place, busy, .. } => {
                 eprintln!("stw: {}; waiting, place {place} in line", busy.message)
             }
             proto::LineEvent::Failed(_) => unreachable!("next returns it as an error"),
@@ -165,6 +175,26 @@ async fn claim_waiting(
     // daemon releases the board.
     c.renew(id, &token, req.ttl_secs).await?;
     Ok(())
+}
+
+/// Until the client behind the wait `id` has its board. Only looks; the lease is taken or
+/// given back by that client.
+async fn wait(c: &Client, id: &str) -> Result<String> {
+    loop {
+        let w = c.wait(id).await?;
+        match w.state {
+            proto::WaitState::Waiting { .. } => tokio::time::sleep(LOOK_AGAIN).await,
+            proto::WaitState::Granted(l) => {
+                return Ok(format!(
+                    "{} is held for you for {} s: call claim_board to take it, or release_board if you no longer need it",
+                    w.board, l.expires_in_secs
+                ));
+            }
+            proto::WaitState::Passed => {
+                return Err(format!("your turn on {} has passed", w.board).into());
+            }
+        }
+    }
 }
 
 /// Command line split into positionals and `--flag value` pairs, in any order.

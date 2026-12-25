@@ -1,14 +1,15 @@
-//! `stw claim --wait` as a process, against the real stellwerkd on fake hardware: what goes
-//! to stdout, exit codes, and a client that is killed.
+//! `stw claim --wait` and `stw wait` as processes, against the real stellwerkd on fake
+//! hardware: what goes to stdout, exit codes, and a client that is killed.
 
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use stellwerkd::fake::{Behaviour, Fake, TIMING};
-use tokio::io::{AsyncBufReadExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 const B: &str = "02:00:00:00:00:01";
 /// Generous, for loaded CI machines; waits end as soon as their condition holds.
@@ -28,7 +29,8 @@ impl Drop for Daemon {
 async fn start() -> Daemon {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let socket = std::env::temp_dir().join(format!("stw-wait-{}-{n}.sock", std::process::id()));
+    // With a space and a quote, for the command that `stw mcp` prints.
+    let socket = std::env::temp_dir().join(format!("stw wait's {}-{n}", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let fake = Fake::default();
@@ -166,4 +168,107 @@ async fn killed_at_the_grant_frees_the_board() {
     // Its lease would last 10 minutes.
     d.until("attached  -").await;
     d.claim(&["--holder", "bob"]).await;
+}
+
+/// `stw mcp` as a process, initialized.
+struct Mcp {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+}
+
+impl Mcp {
+    async fn start(d: &Daemon) -> Self {
+        let mut c = d.command(&["mcp", "--holder", "agent"]);
+        let mut child = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut m = Mcp {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
+            _child: child,
+        };
+        let init = json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        });
+        m.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init}))
+            .await;
+        m.answer().await;
+        m.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        m
+    }
+
+    async fn send(&mut self, msg: Value) {
+        let line = format!("{msg}\n");
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn answer(&mut self) -> Value {
+        let line = tokio::time::timeout(DEADLINE, self.stdout.next_line()).await;
+        serde_json::from_str(&line.unwrap().unwrap().unwrap()).unwrap()
+    }
+
+    /// Calls a tool that succeeds; returns its JSON result.
+    async fn call(&mut self, tool: &str, args: Value) -> Value {
+        let params = json!({"name": tool, "arguments": args});
+        self.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}))
+            .await;
+        let r = self.answer().await["result"].take();
+        assert_ne!(r["isError"], true, "{r}");
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+}
+
+/// Run `command` in a shell that has neither `stw` nor the socket in its environment.
+async fn sh(command: String) -> Output {
+    let mut c = Command::new("sh");
+    c.args(["-c", &command]).env_remove("STELLWERK_SOCKET");
+    c.current_dir("/").kill_on_drop(true);
+    let o = tokio::time::timeout(DEADLINE, c.output()).await;
+    o.expect("still waiting").unwrap()
+}
+
+#[tokio::test]
+async fn stw_wait_ends_when_it_is_the_agents_turn() {
+    let d = start().await;
+    let t = d.claim(&["--holder", "alice"]).await;
+    let mut m = Mcp::start(&d).await;
+    let claim = json!({"board": B, "purpose": "test fix", "wait": true});
+    let r = m.call("claim_board", claim.clone()).await;
+    let command = r["waiting"]["run_in_background"].as_str().unwrap();
+
+    // Twice, as it may be started again; `&&` runs what follows only on the turn.
+    let runs = [(); 2].map(|()| tokio::spawn(sh(format!("{command} && echo chained"))));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(runs.iter().all(|r| !r.is_finished()));
+    d.release(&t).await;
+    d.until("held by agent").await;
+    let late = sh(command.to_owned()).await;
+    assert!(late.status.success(), "{late:?}");
+    for r in runs {
+        let o = r.await.unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+        let out = String::from_utf8(o.stdout).unwrap();
+        assert!(
+            out.starts_with(&format!("{B} is held for you for ")),
+            "{out}"
+        );
+        assert!(out.ends_with("\nchained\n"), "{out}");
+    }
+    // It only reports: the lease still runs out unless the agent takes it.
+    assert_eq!(m.call("claim_board", claim).await["board"], B);
+
+    // The place is gone, so what follows does not run.
+    m.call("release_board", json!({"board": B})).await;
+    d.until("attached  -").await;
+    let o = sh(format!("{command} && echo chained")).await;
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    let want = "stw: no such wait: the place in line is gone, or the id is wrong\n";
+    assert_eq!(String::from_utf8(o.stderr).unwrap(), want);
 }

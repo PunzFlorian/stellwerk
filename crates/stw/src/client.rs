@@ -1,7 +1,7 @@
 //! One async function per stellwerkd endpoint, over the daemon's Unix socket.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::{RequestBuilder, Response, Url};
@@ -109,6 +109,10 @@ impl Client {
         Ok(Self { http, socket })
     }
 
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     pub async fn boards(&self) -> Result<Vec<proto::Board>> {
         let url = Url::parse("http://stellwerk/boards").expect("static url");
         json(self.send(self.http.get(url).timeout(LIST_TIMEOUT)).await?).await
@@ -141,6 +145,11 @@ impl Client {
         }
         let resp = self.send(self.http.post(u).json(req)).await?;
         Ok(Line { resp, buf: vec![] })
+    }
+
+    /// How the wait `id` stands, see [`proto::LineEvent::Waiting`].
+    pub async fn wait(&self, id: &str) -> Result<proto::Wait> {
+        json(self.send(self.http.get(path(&["waits", id]))).await?).await
     }
 
     pub async fn renew(&self, id: &str, token: &str, ttl_secs: u64) -> Result<proto::LeaseInfo> {
@@ -210,12 +219,17 @@ impl Client {
     }
 }
 
-/// `/boards/{id}/{tail}`, with `id` percent-encoded as one path segment.
+/// `/boards/{id}/{tail}`
 fn url(id: &str, tail: &str) -> Url {
+    path(&["boards", id, tail])
+}
+
+/// A URL path, with each segment percent-encoded.
+fn path(segments: &[&str]) -> Url {
     let mut u = Url::parse("http://stellwerk").expect("static url");
     u.path_segments_mut()
         .expect("http url has a path")
-        .extend(["boards", id, tail]);
+        .extend(segments);
     u
 }
 

@@ -82,12 +82,35 @@ pub struct ClaimResponse {
 #[serde(rename_all = "snake_case")]
 pub enum LineEvent {
     /// Sent once, if the board is busy: `place` 1 is next, `busy` says who holds it.
-    Waiting { place: usize, busy: ErrorBody },
+    /// `wait` is the id for `GET /waits/{id}`.
+    Waiting {
+        wait: String,
+        place: usize,
+        busy: ErrorBody,
+    },
     /// The client has the lease. It must renew it before it closes the connection:
     /// until then, the daemon takes the client for gone and releases the lease.
     Granted(ClaimResponse),
     /// The wait is over without a lease.
     Failed(ErrorBody),
+}
+
+/// The answer to `GET /waits/{id}`, for as long as the waiting client is connected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    pub board: String,
+    pub state: WaitState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitState {
+    /// In line: `place` 1 is next, `busy` says why it cannot have the board yet.
+    Waiting { place: usize, busy: ErrorBody },
+    /// The client has the lease.
+    Granted(LeaseInfo),
+    /// The client had the lease, and it has ended.
+    Passed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

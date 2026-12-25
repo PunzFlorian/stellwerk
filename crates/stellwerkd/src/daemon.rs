@@ -57,6 +57,9 @@ pub struct State {
     /// Clients waiting for a board, next one first, by board id. Each is named by the
     /// token its lease will have.
     pub lines: HashMap<String, VecDeque<Token>>,
+    /// Board id and token of each client that had to wait and is still connected, by the
+    /// id that others may look it up with.
+    pub waits: HashMap<String, (String, Token)>,
     /// Leases granted to a waiting client that has not renewed yet, by board id.
     pub unconfirmed: HashMap<String, Token>,
 }
