@@ -44,13 +44,30 @@ pub struct IdfImage {
     pub app_partition: Option<String>,
 }
 
-/// How a flash ended that did not fail.
+/// How a flash ended, unless what is on the flash or whether the board runs is unknown.
 #[derive(Debug, PartialEq)]
 pub enum Flashed {
     /// The image is written and the board reset. Carries what the caller should know.
     Done(Option<String>),
     /// Nothing was written, as the new app would not start; the board was reset.
     Refused(String),
+    /// It failed for this reason before anything was written; the board was reset.
+    Failed(String),
+}
+
+/// `e` with its causes: the errors of probe-rs often say only which step failed. Leaves
+/// out a cause that the text has already.
+pub fn with_causes(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let cause = s.to_string();
+        if !text.contains(&cause) {
+            text = format!("{}: {cause}", text.trim_end_matches('.'));
+        }
+        source = s.source();
+    }
+    text
 }
 
 /// One ESP32 board, held exclusively: the JTAG interface through a nusb claim kept for
@@ -232,23 +249,29 @@ impl Esp32Board {
     /// Write `image` and reset, if the bootloader will then start it. Touches only the
     /// sectors the image covers and, if it selects another app, the one of `otadata`.
     pub fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
-        let (table, app) = check_image(&self.chip, image)?;
-        self.with_session(|s| flash(s, &table, image, &app))
+        let chip = self.chip.clone();
+        self.with_session(|s| match check_image(&chip, image) {
+            Ok((table, app)) => flash(s, &table, image, &app),
+            Err(e) => not_written(s, e),
+        })
     }
 }
 
 /// The steps of a flash that touch the chip, so tests can run without one.
 trait Chip {
+    type Staged;
     fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]>;
-    /// Write `image`, whose partition table has to be `table`, to the partition `app`, and
-    /// clear the `otadata` at `clear` with it.
-    fn write(
+    /// Prepare to write `image`, whose partition table has to be `table`, to the partition
+    /// `app`, and to clear the `otadata` at `clear` with it. Writes nothing yet, but stops
+    /// the app.
+    fn stage(
         &mut self,
         image: &IdfImage,
         app: &str,
         table: &[u8],
         clear: Option<u32>,
-    ) -> Result<()>;
+    ) -> Result<Self::Staged>;
+    fn write(&mut self, staged: Self::Staged) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
 }
 
@@ -257,38 +280,39 @@ trait Chip {
 fn flash(chip: &mut impl Chip, table: &[u8], image: &IdfImage, app: &str) -> Result<Flashed> {
     use otadata::Plan;
     let at = otadata::find(table);
-    let entries = match at {
-        Some(at) => {
-            let read = chip.read_otadata(at);
-            or_restart(chip, read)?
-        }
-        None => otadata::EMPTY,
-    };
-    let (clear, note) = match otadata::plan(table, app, &entries)? {
-        Plan::Write => (None, None),
-        Plan::Warn(note) => (None, Some(note)),
-        Plan::Clear(note) => (at, Some(note)),
-        Plan::Refuse(why) => {
+    let entries = at.map_or(Ok(otadata::EMPTY), |at| chip.read_otadata(at));
+    let (clear, note) = match entries.and_then(|e| otadata::plan(table, app, &e)) {
+        Err(e) => return not_written(chip, e),
+        Ok(Plan::Write) => (None, None),
+        Ok(Plan::Warn(note)) => (None, Some(note)),
+        Ok(Plan::Clear(note)) => (at, Some(note)),
+        Ok(Plan::Refuse(why)) => {
             // Reading stopped the app.
             chip.reset()?;
             return Ok(Flashed::Refused(why));
         }
     };
-    chip.write(image, app, table, clear)?;
+    let staged = match chip.stage(image, app, table, clear) {
+        Ok(staged) => staged,
+        Err(e) => return not_written(chip, e),
+    };
+    chip.write(staged)?;
     chip.reset()?;
     Ok(Flashed::Done(note))
 }
 
-/// For steps that stop the app but write nothing: if one fails, the old app runs again.
-fn or_restart<T>(chip: &mut impl Chip, step: Result<T>) -> Result<T> {
-    if step.is_err() {
-        // The error of the step says more than one of the reset.
-        let _ = chip.reset();
+/// The end of a flash that failed with `e` before [`Chip::write`]: the old app runs again.
+fn not_written(chip: &mut impl Chip, e: Error) -> Result<Flashed> {
+    match chip.reset() {
+        Ok(()) => Ok(Flashed::Failed(with_causes(&*e))),
+        // `e` says more than the error of the reset.
+        Err(_) => Err(e),
     }
-    step
 }
 
 impl Chip for Session {
+    type Staged = FlashLoader;
+
     /// probe-rs keeps its flash read to itself, so this calls the flash algorithm's read
     /// function as a vendor function.
     fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]> {
@@ -318,36 +342,28 @@ impl Chip for Session {
         Ok(entries)
     }
 
-    fn write(
+    fn stage(
         &mut self,
         image: &IdfImage,
         app: &str,
         table: &[u8],
         clear: Option<u32>,
-    ) -> Result<()> {
-        let staged = stage(self, image, app, table, clear);
-        Ok(or_restart(self, staged)?.commit(self, options())?)
+    ) -> Result<FlashLoader> {
+        let mut staged = flashing::build_loader(self, &image.elf, loader(image, app), None)?;
+        check_table(&staged, table)?;
+        if let Some(at) = clear {
+            clear_otadata(&mut staged, at)?;
+        }
+        Ok(staged)
+    }
+
+    fn write(&mut self, staged: FlashLoader) -> Result<()> {
+        Ok(staged.commit(self, options())?)
     }
 
     fn reset(&mut self) -> Result<()> {
         Ok(self.core(0)?.reset()?)
     }
-}
-
-/// Everything a flash writes. Writes nothing yet, but stops the app.
-fn stage(
-    session: &mut Session,
-    image: &IdfImage,
-    app: &str,
-    table: &[u8],
-    clear: Option<u32>,
-) -> Result<FlashLoader> {
-    let mut staged = flashing::build_loader(session, &image.elf, loader(image, app), None)?;
-    check_table(&staged, table)?;
-    if let Some(at) = clear {
-        clear_otadata(&mut staged, at)?;
-    }
-    Ok(staged)
 }
 
 /// probe-rs read the partition table file again. With another table, `otadata` may be
@@ -356,7 +372,7 @@ fn check_table(staged: &FlashLoader, table: &[u8]) -> Result<()> {
     if staged.data().any(|(_, d)| d.ends_with(table)) {
         return Ok(());
     }
-    Err("the partition table file changed during the flash; nothing written".into())
+    Err("the partition table file changed during the flash".into())
 }
 
 /// With the image, not after it: `otadata` is usually in the first 64 KiB, and this way
@@ -716,69 +732,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Records the steps of a flash. Reading fails if the first entry is [`BROKEN`].
-    struct Log([otadata::Entry; 2], Vec<String>);
+    /// Records the steps of a flash. Those that start with one of the last field fail.
+    struct Log([otadata::Entry; 2], Vec<String>, &'static [&'static str]);
 
-    const BROKEN: otadata::Entry = [0xee; 32];
+    impl Log {
+        fn step(&mut self, step: String) -> Result<()> {
+            let fails = self.2.iter().find(|f| step.starts_with(**f));
+            self.1.push(step);
+            fails.map_or(Ok(()), |f| Err(format!("{f} failed").into()))
+        }
+    }
 
     impl Chip for Log {
+        type Staged = Option<u32>;
         fn read_otadata(&mut self, at: u32) -> Result<[otadata::Entry; 2]> {
-            self.1.push(format!("read {at:#x}"));
-            if self.0[0] == BROKEN {
-                return Err("broken".into());
-            }
+            self.step(format!("read {at:#x}"))?;
             Ok(self.0)
         }
-        fn write(&mut self, _: &IdfImage, _: &str, _: &[u8], clear: Option<u32>) -> Result<()> {
-            self.1.push(format!("write, clear {clear:x?}"));
-            Ok(())
+        fn stage(
+            &mut self,
+            _: &IdfImage,
+            _: &str,
+            _: &[u8],
+            clear: Option<u32>,
+        ) -> Result<Option<u32>> {
+            self.step("stage".into())?;
+            Ok(clear)
+        }
+        fn write(&mut self, clear: Option<u32>) -> Result<()> {
+            self.step(format!("write, clear {clear:x?}"))
         }
         fn reset(&mut self) -> Result<()> {
-            self.1.push("reset".into());
-            Ok(())
+            self.step("reset".into())
         }
+    }
+
+    fn run_flash(
+        table: &[u8],
+        target: &str,
+        entries: [otadata::Entry; 2],
+        fail: &'static [&'static str],
+    ) -> (Result<Flashed>, String) {
+        let image = IdfImage {
+            elf: "/fw/app.elf".into(),
+            bootloader: "/fw/boot.bin".into(),
+            partition_table: "/fw/table.csv".into(),
+            app_partition: None,
+        };
+        let mut chip = Log(entries, vec![], fail);
+        let r = flash(&mut chip, table, &image, target);
+        (r, chip.1.join("; "))
     }
 
     #[test]
     fn flash_steps() {
         use otadata::tests::{entry, table, two_slots};
-        let try_run = |table: &[u8], target: &str, entries| {
-            let image = IdfImage {
-                elf: "/fw/app.elf".into(),
-                bootloader: "/fw/boot.bin".into(),
-                partition_table: "/fw/table.csv".into(),
-                app_partition: None,
-            };
-            let mut chip = Log(entries, vec![]);
-            let r = flash(&mut chip, table, &image, target);
-            (r, chip.1.join("; "))
-        };
         let run = |table: &[u8], target: &str, entries| {
-            let (r, log) = try_run(table, target, entries);
+            let (r, log) = run_flash(table, target, entries, &[]);
             (r.unwrap(), log)
         };
         let ota_1 = [otadata::EMPTY[0], entry(2, 2)];
 
         let (r, log) = run(&two_slots(), "ota_1", ota_1);
         assert_eq!(r, Flashed::Done(None));
-        assert_eq!(log, "read 0xd000; write, clear None; reset");
+        assert_eq!(log, "read 0xd000; stage; write, clear None; reset");
 
         let (r, log) = run(&two_slots(), "ota_0", ota_1);
         assert!(matches!(r, Flashed::Done(Some(n)) if n.contains("cleared")));
-        assert_eq!(log, "read 0xd000; write, clear Some(d000); reset");
+        assert_eq!(log, "read 0xd000; stage; write, clear Some(d000); reset");
 
         let (r, log) = run(&two_slots(), "ota_0", [[0x5a; 32]; 2]);
         assert!(matches!(r, Flashed::Done(Some(n)) if n.starts_with("warning: ")));
-        assert_eq!(log, "read 0xd000; write, clear None; reset");
+        assert_eq!(log, "read 0xd000; stage; write, clear None; reset");
 
         // Refused: nothing is written, and the old app runs again.
         let (r, log) = run(&two_slots(), "ota_1", otadata::EMPTY);
         assert!(matches!(r, Flashed::Refused(_)));
-        assert_eq!(log, "read 0xd000; reset");
-
-        // The read failed: the same.
-        let (r, log) = try_run(&two_slots(), "ota_0", [BROKEN; 2]);
-        assert_eq!(r.unwrap_err().to_string(), "broken");
         assert_eq!(log, "read 0xd000; reset");
 
         // Without otadata there is nothing to read.
@@ -786,11 +815,83 @@ mod tests {
         let (r, log) = run(&plain, "factory", ota_1);
         assert_eq!(
             (r, &*log),
-            (Flashed::Done(None), "write, clear None; reset")
+            (Flashed::Done(None), "stage; write, clear None; reset")
         );
         let (r, log) = run(&plain, "ota_0", ota_1);
         assert!(matches!(r, Flashed::Refused(_)));
         assert_eq!(log, "reset");
+    }
+
+    #[test]
+    fn only_a_failure_before_the_write_is_failed() {
+        let run = |fail| {
+            let table = otadata::tests::two_slots();
+            let (r, log) = run_flash(&table, "ota_0", otadata::EMPTY, fail);
+            (r.map_err(|e| e.to_string()), log)
+        };
+        let failed = |why: &str| Ok(Flashed::Failed(why.into()));
+        let error = |why: &str| Err(why.to_string());
+        let written = "read 0xd000; stage; write, clear None";
+
+        assert_eq!(
+            run(&["read"]),
+            (failed("read failed"), "read 0xd000; reset".into())
+        );
+        assert_eq!(
+            run(&["stage"]),
+            (failed("stage failed"), "read 0xd000; stage; reset".into())
+        );
+        // The board does not run again.
+        assert_eq!(
+            run(&["read", "reset"]),
+            (error("read failed"), "read 0xd000; reset".into())
+        );
+        assert_eq!(
+            run(&["stage", "reset"]),
+            (error("stage failed"), "read 0xd000; stage; reset".into())
+        );
+        // Something may be written.
+        assert_eq!(run(&["write"]), (error("write failed"), written.into()));
+        assert_eq!(
+            run(&["reset"]),
+            (error("reset failed"), format!("{written}; reset"))
+        );
+    }
+
+    #[test]
+    fn causes_are_shown_once() {
+        #[derive(Debug)]
+        struct E(&'static str, Option<Box<E>>);
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for E {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_ref().map(|e| &**e as _)
+            }
+        }
+        let e = |text, cause| E(text, Some(Box::new(cause)));
+        let table = E("the table does not fit", None);
+        assert_eq!(with_causes(&table), "the table does not fit");
+        let nested = e(
+            "Bad format.",
+            e("not an image: the table does not fit", table),
+        );
+        assert_eq!(
+            with_causes(&nested),
+            "Bad format: not an image: the table does not fit"
+        );
+        // probe-rs hides the reason of espflash behind two of its own errors.
+        let e = flashing::FileDownloadError::ImageFormatSpecific {
+            format: "esp-idf".into(),
+            source: "the partition table does not fit".into(),
+        };
+        assert_eq!(
+            with_causes(&e),
+            "An error specific to the esp-idf image format has occurred: the partition table does not fit"
+        );
     }
 
     /// Clearing writes otadata and nothing around it; probe-rs puts the rest of the erased

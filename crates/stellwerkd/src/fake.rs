@@ -45,10 +45,12 @@ pub struct World {
     pub bad_image: bool,
     /// Checking an image waits while this is set.
     pub hold_image: bool,
-    /// The next flash fails.
+    /// The next flash fails, and something may be written.
     pub fail_flash: bool,
     /// The next flash is refused with this text, before anything is written.
     pub refuse_flash: Option<String>,
+    /// The next flash fails with this text, before anything is written.
+    pub fail_before_write: Option<String>,
     /// The next flash succeeds with this note.
     pub flash_note: Option<String>,
     /// The next flash panics.
@@ -115,6 +117,22 @@ impl Hw for Fake {
     }
 }
 
+/// An error that does not show its cause, like those of probe-rs.
+#[derive(Debug)]
+struct UsbError(io::Error);
+
+impl std::fmt::Display for UsbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("usb transfer failed")
+    }
+}
+
+impl std::error::Error for UsbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 pub struct FakeBoard(Fake);
 
 impl Drop for FakeBoard {
@@ -138,7 +156,7 @@ impl Board for FakeBoard {
         self.0.begin(&|| false);
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {
-            return Err("usb transfer failed".into());
+            return Err(UsbError(io::ErrorKind::BrokenPipe.into()).into());
         }
         if std::mem::take(&mut w.panic_flash) {
             panic!("fake flash panic");
@@ -146,6 +164,10 @@ impl Board for FakeBoard {
         if let Some(why) = w.refuse_flash.take() {
             w.log.push("reset".into());
             return Ok(Flashed::Refused(why));
+        }
+        if let Some(why) = w.fail_before_write.take() {
+            w.log.push("reset".into());
+            return Ok(Flashed::Failed(why));
         }
         w.log.push(format!("flash {}", image.elf.display()));
         w.flashed = Some(FlashRequest {
