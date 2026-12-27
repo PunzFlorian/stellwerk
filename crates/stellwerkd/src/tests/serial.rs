@@ -161,6 +161,83 @@ fn private_ring_cleared_on_passive_expiry() {
     assert_eq!(st.ring(B, later).read(0), (6, vec![]));
 }
 
+/// Serve a board that was claimed privately after its attach, with old input waiting. With
+/// `reset`, the holder's reset is queued before the first turn, and the board prints "boot"
+/// during it. Returns what the ring then holds, and the board's log.
+fn serve_after_claim(reset: bool) -> (Vec<u8>, Vec<String>) {
+    use crate::hw::Hw;
+    use std::time::Instant;
+    use stellwerk_core::{ReadPolicy, Token};
+    let fake = Fake::default();
+    fake.world().devices = vec![(B.into(), 1, Behaviour::Ok)];
+    fake.world().input.extend(b"secret");
+    let mut board = fake.attach(1).ok().unwrap();
+    let (events, _events_rx) = mpsc::channel();
+    let shared = Shared::new(events);
+    let epoch = {
+        let mut st = shared.lock();
+        let now = Instant::now();
+        let epoch = st.ring(B, now).epoch;
+        st.reg.reconcile([B]);
+        let (holder, purpose) = ("a".into(), "p".into());
+        let ttl = Duration::from_secs(600);
+        st.reg
+            .claim(B, holder, purpose, ReadPolicy::Private, ttl, [1; 16], now)
+            .unwrap();
+        st.lease_changed(B, now);
+        epoch
+    };
+
+    let (cmd, inbox) = mpsc::channel();
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    if reset {
+        fake.world().hold = true;
+        let (op, token) = (daemon::Op::Reset, Token::from_bytes([1; 16]));
+        cmd.send(daemon::Msg::Cmd(daemon::Cmd { op, token, reply }))
+            .unwrap();
+    }
+    std::thread::scope(|s| {
+        let serving = s.spawn(|| {
+            let inbox = inbox; // Moved in: a Receiver cannot be shared.
+            daemon::serve_board(B, &mut *board, &inbox, &shared, epoch)
+        });
+        if reset {
+            while fake.world().started == 0 && !serving.is_finished() {
+                std::thread::yield_now();
+            }
+            let mut w = fake.world();
+            w.input.extend(b"boot");
+            w.hold = false;
+        }
+        // The input is either cleared or read. Bytes that were read are in the ring before
+        // the thread sees the Quit.
+        while !fake.world().input.is_empty() && !serving.is_finished() {
+            std::thread::yield_now();
+        }
+        cmd.send(daemon::Msg::Quit).unwrap();
+        serving.join().unwrap().unwrap();
+    });
+    let output = shared.lock().ring(B, Instant::now()).read(0).1;
+    let log = fake.world().log.clone();
+    (output, log)
+}
+
+/// The board thread's first turn can come after a private lease started or ended.
+#[test]
+fn lease_change_before_the_first_turn_clears_the_input() {
+    let (output, log) = serve_after_claim(false);
+    assert_eq!(output, b"");
+    assert_eq!(log, ["clear input"]);
+}
+
+/// A new holder's first command can be queued before the thread sees the lease change.
+#[test]
+fn output_of_the_first_command_survives_the_clear() {
+    let (output, log) = serve_after_claim(true);
+    assert_eq!(output, b"boot");
+    assert_eq!(log, ["clear input", "reset"]);
+}
+
 #[tokio::test]
 async fn detach_and_unplug_end_long_poll() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);

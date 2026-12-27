@@ -309,6 +309,8 @@ impl<H: Hw> Discovery<H> {
             Kind::Waiting { backoff, .. } => backoff,
         };
         let now = Instant::now();
+        // Before the attach: a private lease that starts or ends from here on changes it.
+        let epoch = self.shared.lock().ring(id, Instant::now()).epoch;
         // A panic here would end discovery for every board.
         let attached = catch_unwind(AssertUnwindSafe(|| self.hw.attach(dev.key)))
             .unwrap_or_else(|p| Err(panicked(&*p).into()));
@@ -319,7 +321,7 @@ impl<H: Hw> Discovery<H> {
                 let (shared, owned_id, generation) =
                     (self.shared.clone(), id.to_owned(), self.generation);
                 let thread = std::thread::spawn(move || {
-                    board_thread(&owned_id, board, &rx, &shared, generation)
+                    board_thread(&owned_id, board, &rx, &shared, generation, epoch)
                 });
                 dev.chip = Some("esp32s3".into());
                 dev.kind = Kind::Attached {
@@ -488,10 +490,11 @@ fn board_thread(
     inbox: &mpsc::Receiver<Msg>,
     shared: &Shared,
     generation: u64,
+    epoch: u64,
 ) {
     // Every end but a requested one must report `Died`, a panic included: otherwise the
     // board stays listed as attached with nobody serving it.
-    if let Err(error) = caught(|| serve_board(id, &mut *board, inbox, shared)) {
+    if let Err(error) = caught(|| serve_board(id, &mut *board, inbox, shared, epoch)) {
         eprintln!("board {id}: {error}; re-attaching");
         drop(board);
         let _ = shared.events.send(Event::Died(id.to_owned(), generation));
@@ -514,24 +517,22 @@ fn panicked(payload: &(dyn Any + Send)) -> String {
     format!("panicked: {}", message.unwrap_or("no message"))
 }
 
-/// Serve one board until it is told to quit. An `Err` is a hardware error.
-fn serve_board(
+/// Serve one board until it is told to quit. An `Err` is a hardware error. `last_epoch` is
+/// the ring's epoch from before the attach.
+pub(crate) fn serve_board(
     id: &str,
     board: &mut dyn Board,
     inbox: &mpsc::Receiver<Msg>,
     shared: &Shared,
+    mut last_epoch: u64,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
-    let mut last_epoch = None;
     loop {
-        match inbox.try_recv() {
-            Ok(Msg::Cmd(cmd)) => {
-                run(id, board, cmd, shared)?;
-                continue;
-            }
+        let cmd = match inbox.try_recv() {
+            Ok(Msg::Cmd(cmd)) => Some(cmd),
             Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
-        }
+            Err(TryRecvError::Empty) => None,
+        };
         let epoch = {
             let mut st = shared.lock();
             let now = Instant::now();
@@ -539,12 +540,17 @@ fn serve_board(
         };
         // The ring was cleared (a private lease started or ended): bytes still in the
         // tty buffer belong to the old lease, so drop them too.
-        if last_epoch.is_some_and(|e| e != epoch) {
+        if last_epoch != epoch {
             board
                 .clear_input()
                 .map_err(|e| format!("serial clear: {e}"))?;
         }
-        last_epoch = Some(epoch);
+        last_epoch = epoch;
+        // After the clear, which would also drop what the board prints in response.
+        if let Some(cmd) = cmd {
+            run(id, board, cmd, shared)?;
+            continue;
+        }
         match board.read(&mut buf) {
             Ok(0) => return Err("serial port closed".into()),
             Ok(n) => {
