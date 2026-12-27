@@ -34,8 +34,12 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
-    pub fn absent() -> Self {
-        LeaseError::Absent.into()
+    pub fn absent(id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "absent",
+            format!("board {id} not present"),
+        )
     }
 
     pub fn hardware(message: impl Into<String>) -> Self {

@@ -471,8 +471,11 @@ async fn read_serial(
 
 /// `e`, except that `Absent` for a board that is connected but not attached says why.
 fn not_ready(st: &crate::daemon::State, id: &str, e: LeaseError) -> ApiError {
-    let Some(entry) = st.boards.get(id).filter(|_| e == LeaseError::Absent) else {
+    if e != LeaseError::Absent {
         return e.into();
+    }
+    let Some(entry) = st.boards.get(id) else {
+        return ApiError::absent(id);
     };
     let conflict = |code, message: String| ApiError::new(StatusCode::CONFLICT, code, message);
     match entry.state {
@@ -492,7 +495,7 @@ fn not_ready(st: &crate::daemon::State, id: &str, e: LeaseError) -> ApiError {
         proto::BoardState::Detached => {
             conflict("detached", "board is detached, attach it first".into())
         }
-        proto::BoardState::Attached | proto::BoardState::Absent => e.into(),
+        proto::BoardState::Attached | proto::BoardState::Absent => ApiError::absent(id),
     }
 }
 

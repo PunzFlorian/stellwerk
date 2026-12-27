@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use stellwerk_core::{ReadPolicy, Registry, Token};
+use stellwerk_core::{LeaseError, ReadPolicy, Registry, Token};
 use stellwerk_proto::BoardState;
 use tokio::sync::{oneshot, watch};
 
 use crate::error::ApiError;
-use crate::hw::{AttachError, Board, Flashed, Hw, IdfImage};
+use crate::hw::{AttachError, Board, Error, Flashed, Hw, IdfImage, with_causes};
 use crate::ring::Ring;
 
 /// A flash needs at least this much lease left when it starts.
@@ -302,7 +302,7 @@ impl<H: Hw> Discovery<H> {
 
     fn try_attach(&mut self, id: &str) -> Result<(), ApiError> {
         let timing = self.timing;
-        let dev = self.devs.get_mut(id).ok_or_else(ApiError::absent)?;
+        let dev = self.devs.get_mut(id).ok_or_else(|| ApiError::absent(id))?;
         let backoff = match dev.kind {
             Kind::Attached { .. } => return Ok(()),
             Kind::Unsupported => return Err(unsupported(dev.chip.as_deref())),
@@ -360,18 +360,21 @@ impl<H: Hw> Discovery<H> {
 
     fn attach_request(&mut self, id: &str) -> Result<(), ApiError> {
         self.rescan();
-        self.devs.get_mut(id).ok_or_else(ApiError::absent)?.want = true;
+        self.devs
+            .get_mut(id)
+            .ok_or_else(|| ApiError::absent(id))?
+            .want = true;
         let r = self.try_attach(id);
         self.publish();
         r
     }
 
     fn detach_request(&mut self, id: &str) -> Result<(), ApiError> {
-        let dev = self.devs.get_mut(id).ok_or_else(ApiError::absent)?;
+        let dev = self.devs.get_mut(id).ok_or_else(|| ApiError::absent(id))?;
         let old = {
             let mut st = self.shared.lock();
             if let Some(lease) = st.reg.status(id, Instant::now()).and_then(|s| s.lease) {
-                return Err(stellwerk_core::LeaseError::Busy(lease).into());
+                return Err(LeaseError::Busy(lease).into());
             }
             // Free only until the next in line looks again.
             if matches!(dev.kind, Kind::Attached { .. })
@@ -496,9 +499,9 @@ fn board_thread(
 }
 
 /// Run `f`, turning a panic into an error.
-fn caught<T, E: ToString>(f: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
+fn caught<T, E: Into<Error>>(f: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        Ok(r) => r.map_err(|e| with_causes(&*e.into())),
         Err(p) => Err(panicked(&*p)),
     }
 }
@@ -568,6 +571,7 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     }
     let check = |st: &State, now| match (&cmd.op, st.reg.check(id, Some(&cmd.token), now)) {
         _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
+        (_, Err(LeaseError::Absent)) => Err(ApiError::absent(id)),
         (_, Err(e)) => Err(e.into()),
         (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Err(ApiError::lease_expiring(left)),
         (_, Ok(left)) => Ok(left),
@@ -603,6 +607,9 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
             board.flash(image).map(|f| match f {
                 Flashed::Done(note) => Ok(note),
                 Flashed::Refused(why) => Err(ApiError::would_not_start(&why)),
+                Flashed::Failed(why) => Err(ApiError::hardware(format!(
+                    "nothing written, board restarted: {why}"
+                ))),
             })
         })
         .map_err(|e| format!("flash state unknown: {e}")),

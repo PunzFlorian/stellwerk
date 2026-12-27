@@ -259,7 +259,7 @@ impl Server {
                 Ok(l) => return ok(json!({"board": a.board, "lease": l})),
                 // The lease is gone, for example after a daemon restart: claim afresh.
                 Err(client::Error::Api(b)) if b.code == "not_held" => self.forget(&a.board, &t),
-                Err(e) => return Err(api(e)),
+                Err(e) => return Err(self.api(&a.board, e)),
             }
         }
         // Here, as the renewer may have found out first.
@@ -288,8 +288,8 @@ impl Server {
         };
         let (r, line) = if a.wait {
             let line = self.c.wait_in_line(&a.board, &req, None).await;
-            let mut line = line.map_err(api)?;
-            match line.next().await.map_err(api)? {
+            let mut line = line.map_err(|e| self.api(&a.board, e))?;
+            match line.next().await.map_err(|e| self.api(&a.board, e))? {
                 LineEvent::Waiting { wait, place, busy } => {
                     let answer = self.waiting(&a.board, &wait, place, busy);
                     waits.insert(a.board, Waiting { id: wait, line });
@@ -299,7 +299,13 @@ impl Server {
                 LineEvent::Failed(_) => unreachable!("next returns it as an error"),
             }
         } else {
-            (self.c.claim(&a.board, &req).await.map_err(api)?, None)
+            (
+                self.c
+                    .claim(&a.board, &req)
+                    .await
+                    .map_err(|e| self.api(&a.board, e))?,
+                None,
+            )
         };
         self.hold(&a.board, r.token, line);
         ok(json!({"board": a.board, "lease": r.lease}))
@@ -334,7 +340,7 @@ impl Server {
         if !matches!(&released, Err(client::Error::Api(b)) if b.code == "running") {
             self.forget(&a.board, &token);
         }
-        released.map_err(api)?;
+        released.map_err(|e| self.api(&a.board, e))?;
         ok(json!({"released": a.board}))
     }
 
@@ -372,9 +378,13 @@ impl Server {
         self.c
             .renew(&a.board, &t, FLASH_TTL_SECS)
             .await
-            .map_err(api)?;
+            .map_err(|e| self.api(&a.board, e))?;
         let since = self.serial_end(&a.board, &t).await?;
-        let note = self.c.flash(&a.board, &t, &req).await.map_err(api)?;
+        let note = self
+            .c
+            .flash(&a.board, &t, &req)
+            .await
+            .map_err(|e| self.api(&a.board, e))?;
         let mut r = json!({"serial_since": since});
         if let Some(note) = note {
             r["note"] = note.into();
@@ -392,7 +402,10 @@ impl Server {
         a.board = self.serial(&a.board).await?;
         let t = self.need(&a.board)?;
         let since = self.serial_end(&a.board, &t).await?;
-        self.c.reset(&a.board, &t).await.map_err(api)?;
+        self.c
+            .reset(&a.board, &t)
+            .await
+            .map_err(|e| self.api(&a.board, e))?;
         ok(json!({"serial_since": since}))
     }
 
@@ -416,7 +429,7 @@ impl Server {
             .c
             .read_serial(&a.board, token.as_deref(), a.since.unwrap_or(0), wait)
             .await
-            .map_err(api)?;
+            .map_err(|e| self.api(&a.board, e))?;
         let data = &s.data[..s.data.len().min(max)];
         ok(json!({
             "start": s.start,
@@ -436,7 +449,7 @@ impl Server {
         self.c
             .write_serial(&a.board, &t, a.data.into_bytes())
             .await
-            .map_err(api)?;
+            .map_err(|e| self.api(&a.board, e))?;
         ok(json!({"written": n}))
     }
 }
@@ -533,7 +546,7 @@ impl Server {
             "waiting": {
                 "board": board,
                 "place": place,
-                "busy": busy,
+                "busy": self.named(board, busy),
                 "wait": wait,
                 "run_in_background": command,
             },
@@ -544,6 +557,22 @@ impl Server {
                  cannot run the command, call claim_board again to check."
             ),
         }))
+    }
+
+    /// An error of the daemon about `board`, see [`api`].
+    fn api(&self, board: &str, e: client::Error) -> String {
+        api(match e {
+            client::Error::Api(b) => client::Error::Api(self.named(board, b)),
+            e => e,
+        })
+    }
+
+    /// `e` with the name of `board`: the daemon knows only serial numbers.
+    fn named(&self, board: &str, mut e: ErrorBody) -> ErrorBody {
+        if e.code == "absent" {
+            e.message = e.message.replace(board, &self.config.label(board));
+        }
+        e
     }
 
     /// Hold the lease `token` on `board` and keep it alive from now on.
@@ -575,7 +604,7 @@ impl Server {
     /// Where serial output ends now: the `since` for output after the next command.
     async fn serial_end(&self, board: &str, token: &str) -> Result<u64, String> {
         let s = self.c.read_serial(board, Some(token), u64::MAX, 0).await;
-        Ok(s.map_err(api)?.next)
+        Ok(s.map_err(|e| self.api(board, e))?.next)
     }
 
     /// Renew the lease until a renew fails or the board goes unused for `idle`; then

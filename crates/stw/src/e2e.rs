@@ -382,7 +382,7 @@ async fn unplug_ends_a_waiting_read() {
     let e = api(r.unwrap_err());
     assert_eq!(
         (e.code.as_str(), e.message.as_str()),
-        ("absent", "board not present")
+        ("absent", format!("board {B} not present").as_str())
     );
     assert!(d.board(B).await.is_none());
 }
@@ -724,9 +724,34 @@ async fn wait_limit_ends_as_busy() {
     let e = turn(&mut line).await.unwrap_err();
     assert_eq!(
         (e.code.as_str(), e.message.as_str()),
-        ("busy", "board not present")
+        ("busy", format!("board {B} not present").as_str())
     );
     d.c.release(B, &t).await.unwrap();
+}
+
+#[tokio::test]
+async fn flash_that_wrote_nothing_disturbs_no_other_client() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let t = d.claim("holder", ReadPolicy::Public, 600).await.unwrap();
+    let mut line = d.wait("first", 60, None, 1).await;
+    // As `stw monitor` reads.
+    let c = d.c.clone();
+    let monitor = tokio::spawn(async move { c.read_serial(B, None, 0, 20_000).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    d.fake.world().fail_before_write = Some("broken".into());
+    let e = api(d.c.flash(B, &t, &image()).await.unwrap_err());
+    assert_eq!(e.message, "nothing written, board restarted: broken");
+    still_waiting(&mut line).await;
+    assert!(!monitor.is_finished(), "{:?}", monitor.await);
+    d.fake.world().input.extend(b"old app\n");
+    assert_eq!(monitor.await.unwrap().unwrap().data, b"old app\n");
+    assert_eq!(d.holder().await.unwrap(), "holder");
+
+    d.c.release(B, &t).await.unwrap();
+    turn(&mut line).await.unwrap();
+    assert_eq!(d.fake.world().attaches, 1);
 }
 
 #[tokio::test]
@@ -1150,6 +1175,50 @@ async fn mcp_takes_a_name_or_a_serial() {
     let e = m.call("reset", named).await.unwrap_err();
     let msg = format!("no lease on sensor-board ({B}) here; claim_board first");
     assert_eq!(e, json!({"code": "not_claimed", "message": msg}));
+    m.close().await;
+}
+
+#[tokio::test]
+async fn mcp_names_a_board_that_is_not_there() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_attached(B).await;
+    let h = Home::new();
+    h.config(&format!("[boards]\nsensor-board = \"{B}\"\n"));
+    let mut m = mcp_with_names(&d, &h).await;
+    let claim = json!({"board": "sensor-board", "purpose": "test", "wait": true});
+    let named = format!("board sensor-board ({B}) not present");
+    let absent = json!({"code": "absent", "message": named});
+
+    // While it waits, and while it holds the board.
+    let t = d.claim("holder", ReadPolicy::Public, 600).await.unwrap();
+    m.call("claim_board", claim.clone()).await.unwrap();
+    d.unplug().await;
+    let r = m.call("claim_board", claim.clone()).await.unwrap();
+    assert_eq!(r["waiting"]["busy"], absent);
+    d.c.release(B, &t).await.unwrap();
+    m.call("release_board", claim.clone()).await.unwrap();
+    d.fake.world().devices = vec![(B.into(), 2, Behaviour::Ok)];
+    d.wait_attached(B).await;
+    m.call("claim_board", claim.clone()).await.unwrap();
+    d.unplug().await;
+    let mut args = json!(image());
+    args["board"] = "sensor-board".into();
+    args["data"] = "x".into();
+    for tool in ["flash", "reset", "serial_read", "serial_write"] {
+        let e = m.call(tool, args.clone()).await.unwrap_err();
+        assert_eq!(e, absent, "{tool}");
+    }
+    m.call("release_board", claim.clone()).await.unwrap();
+
+    for wait in [true, false] {
+        let claim = json!({"board": "sensor-board", "purpose": "test", "wait": wait});
+        assert_eq!(m.call("claim_board", claim).await.unwrap_err(), absent);
+    }
+    // Without a name, only the serial number.
+    h.config("");
+    let e = m.call("claim_board", json!({"board": B, "purpose": "test"}));
+    let message = format!("board {B} not present");
+    assert_eq!(e.await.unwrap_err()["message"], json!(message));
     m.close().await;
 }
 

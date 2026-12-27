@@ -264,6 +264,12 @@ async fn claim_errors_map_to_status() {
         (s, v["code"].as_str()),
         (StatusCode::NOT_FOUND, Some("absent"))
     );
+    assert_eq!(v["message"], "board nope not present");
+    for op in ["attach", "detach"] {
+        let uri = format!("/boards/nope/{op}");
+        let (_, v) = d.json(Method::POST, &uri, None, None).await;
+        assert_eq!(v["message"], "board nope not present", "{op}");
+    }
     let (s, v) = d
         .json(Method::POST, &lease, None, Some(json!({"holder": 1})))
         .await;
@@ -353,6 +359,23 @@ async fn refused_flash_leaves_the_board_attached() {
 }
 
 #[tokio::test]
+async fn flash_that_wrote_nothing_leaves_the_board_attached() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().fail_before_write = Some("the table does not fit".into());
+    let (s, v) = d.flash(Some(&token)).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let message = "nothing written, board restarted: the table does not fit";
+    assert_eq!(v, json!({"code": "hardware", "message": message}));
+    // At once, on the same lease.
+    d.reset_works(&token).await;
+    assert_eq!(d.flash(Some(&token)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.fake.world().log, ["reset", "reset", "flash /fw/app.elf"]);
+    assert_eq!(d.fake.world().attaches, 1);
+}
+
+#[tokio::test]
 async fn failed_flash_reattaches_and_keeps_lease() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
@@ -360,14 +383,32 @@ async fn failed_flash_reattaches_and_keeps_lease() {
     d.fake.world().fail_flash = true;
     let (s, v) = d.flash(Some(&token)).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        v["message"]
-            .as_str()
-            .unwrap()
-            .contains("flash state unknown"),
-        "{v}"
+    assert_eq!(
+        v["message"],
+        "flash state unknown: usb transfer failed: broken pipe"
     );
     d.wait_reattached(&token).await;
+}
+
+#[tokio::test]
+async fn queued_command_names_the_board_that_left() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let running = d.hold("reset", &token).await;
+    let uri = format!("/boards/{B}/reset");
+    let queued = d.json(Method::POST, &uri, Some(&token), None);
+    let unplug = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        d.fake.world().devices.clear();
+        d.wait_state(B, "absent").await;
+        d.fake.world().hold = false;
+    };
+    let ((s, v), ()) = tokio::join!(queued, unplug);
+    let message = format!("board {B} not present");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v, json!({"code": "absent", "message": message}));
+    running.await.unwrap();
 }
 
 #[tokio::test]
