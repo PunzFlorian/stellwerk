@@ -399,7 +399,8 @@ async fn names_work_and_a_token_stays_with_its_board() {
         assert!(o.status.success(), "{o:?}");
         [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap())
     };
-    let plain = format!("{B}  esp32s3  attached  -\n{OTHER}  esp32s3  attached  -\n");
+    let header = "SERIAL             CHIP     STATE     LEASE";
+    let plain = format!("{header}\n{B}  esp32s3  attached  -\n{OTHER}  esp32s3  attached  -\n");
     assert_eq!(discover().await, [&plain, ""]);
 
     let file = d.config.join("stellwerk/config.toml");
@@ -407,7 +408,10 @@ async fn names_work_and_a_token_stays_with_its_board() {
     let write = |text: &str| std::fs::write(&file, text).unwrap();
     let name = |serial| write(&format!("[boards]\nsensor-board = \"{serial}\"\n"));
     name(B);
-    let named = plain.replacen("-\n", "-  sensor-board\n", 1);
+    let named =
+        plain
+            .replacen("LEASE\n", "LEASE  NAME\n", 1)
+            .replacen("-\n", "-      sensor-board\n", 1);
     assert_eq!(discover().await, [&named, ""]);
 
     let said = format!("stw: sensor-board is {B}\n");

@@ -354,10 +354,17 @@ fn absolute(p: &str) -> Result<PathBuf> {
     Ok(std::path::absolute(Path::new(p))?)
 }
 
-/// One line per board: id, chip, state, lease, name if it has one, in aligned columns.
-/// The name comes last, so that the others stay where scripts expect them.
+/// A header, then one line per board, in aligned columns. NAME is there only if a board has one.
 fn board_table(boards: &[proto::Board], names: &Names) -> String {
-    let rows: Vec<[String; 5]> = boards.iter().map(|b| board_row(b, names)).collect();
+    let mut rows: Vec<[String; 5]> = boards.iter().map(|b| board_row(b, names)).collect();
+    let name = match rows.iter().any(|r| !r[4].is_empty()) {
+        true => "NAME",
+        false => "",
+    };
+    rows.insert(
+        0,
+        ["SERIAL", "CHIP", "STATE", "LEASE", name].map(Into::into),
+    );
     let width = |i: usize| rows.iter().map(|r| r[i].len()).max().unwrap_or(0);
     let (w0, w1, w2, w3) = (width(0), width(1), width(2), width(3));
     rows.iter()

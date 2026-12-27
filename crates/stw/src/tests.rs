@@ -111,17 +111,22 @@ fn discover_columns_align() {
     ];
     assert_eq!(
         board_table(&boards, &Names::default()),
-        "02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
+        "SERIAL             CHIP             STATE        LEASE\n\
+         02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)\n\
          AA:02              IDCODE [0x5c25]  unsupported  -\n\
          AA:03              -                absent       -\n"
     );
-    assert_eq!(board_table(&[], &Names::default()), "");
+    assert_eq!(
+        board_table(&[], &Names::default()),
+        "SERIAL  CHIP  STATE  LEASE\n"
+    );
 
     let h = Home::new();
     h.config(&format!("[boards]\nsensor-board = \"{ID}\"\n"));
     assert_eq!(
         board_table(&boards, &h.get().load().unwrap()),
-        "02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)  sensor-board\n\
+        "SERIAL             CHIP             STATE        LEASE                                            NAME\n\
+         02:00:00:00:00:01  esp32s3          attached     held by bob (test, public read, expires in 60s)  sensor-board\n\
          AA:02              IDCODE [0x5c25]  unsupported  -\n\
          AA:03              -                absent       -\n"
     );

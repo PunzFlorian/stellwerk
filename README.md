@@ -66,10 +66,11 @@ If the board is busy, `stw claim $B --wait` waits in line until it has the lease
 `--wait 10m` gives up after 10 minutes. stdout has only the token, so
 `T=$(stw claim $B --wait) && stw flash $B --token $T ...` works.
 
-`stw discover` prints one line per board: USB serial number, chip, state, lease, and its name
-if it has one.
+`stw discover` prints a header, then one line per board. The `NAME` column is there only if a
+listed board has a name.
 
 ```
+SERIAL             CHIP     STATE     LEASE                                                               NAME
 3C:84:27:00:00:01  esp32s3  attached  -
 3C:84:27:00:00:02  esp32s3  attached  held by claude (mcp 48213) (test fix, public read, expires in 52s)  sensor-board
 ```
