@@ -161,6 +161,50 @@ fn private_ring_cleared_on_passive_expiry() {
     assert_eq!(st.ring(B, later).read(0), (6, vec![]));
 }
 
+/// The board thread's first turn can come after a private lease started or ended.
+#[test]
+fn lease_change_before_the_first_turn_clears_the_input() {
+    use crate::hw::Hw;
+    use std::time::Instant;
+    use stellwerk_core::ReadPolicy;
+    let fake = Fake::default();
+    fake.world().devices = vec![(B.into(), 1, Behaviour::Ok)];
+    fake.world().input.extend(b"secret");
+    let mut board = fake.attach(1).ok().unwrap();
+    let (events, _events_rx) = mpsc::channel();
+    let shared = Shared::new(events);
+    let epoch = {
+        let mut st = shared.lock();
+        let now = Instant::now();
+        let epoch = st.ring(B, now).epoch;
+        st.reg.reconcile([B]);
+        let (holder, purpose) = ("a".into(), "p".into());
+        let ttl = Duration::from_secs(600);
+        st.reg
+            .claim(B, holder, purpose, ReadPolicy::Private, ttl, [1; 16], now)
+            .unwrap();
+        st.lease_changed(B, now);
+        epoch
+    };
+
+    let (cmd, inbox) = mpsc::channel();
+    std::thread::scope(|s| {
+        let serving = s.spawn(|| {
+            let inbox = inbox; // Moved in: a Receiver cannot be shared.
+            daemon::serve_board(B, &mut *board, &inbox, &shared, epoch)
+        });
+        // The input is either cleared or read. Bytes that were read are in the ring before
+        // the thread sees the Quit.
+        while !fake.world().input.is_empty() && !serving.is_finished() {
+            std::thread::yield_now();
+        }
+        cmd.send(daemon::Msg::Quit).unwrap();
+        serving.join().unwrap().unwrap();
+    });
+    assert_eq!(shared.lock().ring(B, Instant::now()).read(0), (0, vec![]));
+    assert_eq!(fake.world().log, ["clear input"]);
+}
+
 #[tokio::test]
 async fn detach_and_unplug_end_long_poll() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
