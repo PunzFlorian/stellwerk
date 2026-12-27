@@ -528,14 +528,11 @@ pub(crate) fn serve_board(
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
     loop {
-        match inbox.try_recv() {
-            Ok(Msg::Cmd(cmd)) => {
-                run(id, board, cmd, shared)?;
-                continue;
-            }
+        let cmd = match inbox.try_recv() {
+            Ok(Msg::Cmd(cmd)) => Some(cmd),
             Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
-        }
+            Err(TryRecvError::Empty) => None,
+        };
         let epoch = {
             let mut st = shared.lock();
             let now = Instant::now();
@@ -549,6 +546,11 @@ pub(crate) fn serve_board(
                 .map_err(|e| format!("serial clear: {e}"))?;
         }
         last_epoch = epoch;
+        // After the clear, which would also drop what the board prints in response.
+        if let Some(cmd) = cmd {
+            run(id, board, cmd, shared)?;
+            continue;
+        }
         match board.read(&mut buf) {
             Ok(0) => return Err("serial port closed".into()),
             Ok(n) => {
