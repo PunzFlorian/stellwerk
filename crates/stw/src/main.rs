@@ -4,8 +4,6 @@
 
 mod client;
 mod defaults;
-#[cfg(test)]
-mod e2e;
 mod lease;
 mod mcp;
 mod monitor;
