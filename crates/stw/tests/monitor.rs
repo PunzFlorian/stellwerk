@@ -145,8 +145,9 @@ fn serve(world: World) -> (Arc<Mutex<World>>, PathBuf) {
 async fn start(world: World, input: &str) -> Monitor {
     let (world, socket) = serve(world);
     let mut child = Command::new(env!("CARGO_BIN_EXE_stw"))
-        .args(["monitor", "B"])
+        .args(["monitor", "AA:01"])
         .env("STELLWERK_SOCKET", &socket)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -296,10 +297,14 @@ async fn background_monitor_keeps_logging_and_reads_input_after_fg() {
     let mut terminal = std::fs::File::from(master);
 
     let mut sh = Command::new("sh");
-    sh.args(["-c", "set -m; \"$0\" monitor B >/dev/null & read go; fg"])
-        .arg(env!("CARGO_BIN_EXE_stw"))
-        .env("STELLWERK_SOCKET", &socket)
-        .kill_on_drop(true);
+    sh.args([
+        "-c",
+        "set -m; \"$0\" monitor AA:01 >/dev/null & read go; fg",
+    ])
+    .arg(env!("CARGO_BIN_EXE_stw"))
+    .env("STELLWERK_SOCKET", &socket)
+    .env("XDG_CONFIG_HOME", "/nonexistent")
+    .kill_on_drop(true);
     // SAFETY: login_tty only makes system calls: a new session with this terminal.
     unsafe {
         sh.pre_exec(move || match libc::login_tty(slave) {
