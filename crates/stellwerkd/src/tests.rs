@@ -150,7 +150,10 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(self.fake.world().attaches, 2);
-        self.wait_state(B, "attached").await;
+        // Answered once the new attach is published; until then commands go to the old one.
+        let attach = format!("/boards/{B}/attach");
+        let (s, _, _) = self.call(Method::POST, &attach, None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
         self.reset_works(token).await;
         assert_eq!(self.release(token).await.0, StatusCode::NO_CONTENT);
     }

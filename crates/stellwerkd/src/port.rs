@@ -32,6 +32,21 @@ const NO_WAIT: Timespec = Timespec {
 /// Create the directory for the links to the ports, or empty it of the links that a crashed
 /// daemon left: the system reuses the names of PTYs, so they may lead to someone's terminal.
 pub fn prepare_dir(dir: &Path) -> io::Result<()> {
+    own_dir(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // A daemon that is still ending removes its links at the same time.
+        match entry.file_type() {
+            Ok(t) if t.is_symlink() => remove(&entry.path())?,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Create `dir` if it is missing, and check that nobody else can change it.
+fn own_dir(dir: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         r => return r,
@@ -44,13 +59,15 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
             "not a directory that only you can open; remove it",
         ));
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_symlink() {
-            fs::remove_file(entry.path())?;
-        }
-    }
     Ok(())
+}
+
+/// Remove a file that may be gone already.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Held while a link is checked and changed: after a replug, the old board thread may still
@@ -58,6 +75,23 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
 fn links() -> MutexGuard<'static, ()> {
     static LINKS: Mutex<()> = Mutex::new(());
     LINKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Make `link` lead to `name`. An old link is replaced in one step, for a program that opens
+/// it right now.
+pub fn set_link(link: &Path, name: &Path) -> io::Result<()> {
+    let (Some(dir), Some(file)) = (link.parent(), link.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    own_dir(dir)?;
+    // No board id starts with a dot.
+    let mut new = OsString::from(".");
+    new.push(file);
+    let new = dir.join(new);
+    let _links = links();
+    remove(&new)?;
+    symlink(name, &new)?;
+    fs::rename(&new, link)
 }
 
 /// Owned by one board thread. No call waits for the program.
@@ -70,6 +104,10 @@ pub struct Port {
     queue: VecDeque<u8>,
     /// Whether a process had the port open at the last look.
     open: bool,
+    /// A process has had the port open, so on Linux the next program needs a new PTY.
+    used: bool,
+    /// Making that PTY failed. Logged once.
+    failed: bool,
     /// Output was dropped, and the program has not caught up since.
     behind: bool,
 }
@@ -100,18 +138,15 @@ impl Port {
             .write(true)
             .custom_flags(libc::O_NOCTTY)
             .open(&name)?;
-
-        let _links = links();
-        match fs::remove_file(&link) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => symlink(&name, &link)?,
-        }
+        set_link(&link, &name)?;
         Ok(Self {
             pty: pty.into(),
             name,
             link,
             queue: VecDeque::new(),
             open: false,
+            used: false,
+            failed: false,
             behind: false,
         })
     }
@@ -132,21 +167,23 @@ impl Port {
         let program = fds[0].revents();
         let output = fds.get(1).is_none_or(|b| !b.revents().is_empty());
         if program.contains(PollFlags::HUP) {
-            if self.open {
-                // A new PTY for the next program: on Linux, the old one still has output
-                // for the last program, and stays locked if that one had locked it.
-                match Self::at(self.link.clone()) {
-                    Ok(new) => *self = new,
-                    Err(e) => {
-                        eprintln!("{}: {e}", self.link.display());
-                        self.open = false;
-                        self.clear();
-                    }
+            self.open = false;
+            self.clear();
+            // macOS itself drops the old output and the lock, so the PTY can stay. There,
+            // opening a link can also fail while it is replaced.
+            if cfg!(target_os = "linux")
+                && (self.used || self.left_locked())
+                && let Err(e) = self.renew()
+            {
+                // The next turn tries again.
+                if !std::mem::replace(&mut self.failed, true) {
+                    eprintln!("{}: {e}", self.link.display());
                 }
             }
             return true;
         }
         self.open = true;
+        self.used = true;
         if program.contains(PollFlags::IN) {
             let _ = self.pty.read(&mut [0; 4096]);
         }
@@ -154,11 +191,41 @@ impl Port {
         output || !wait
     }
 
+    /// A new PTY for the next program: on Linux, the old one still has output for the last
+    /// program, and stays locked if that one had locked it.
+    pub fn renew(&mut self) -> io::Result<()> {
+        let new = Self::at(self.link.clone())?;
+        if self.hung_up() {
+            *self = new;
+            return Ok(());
+        }
+        // A program opened the old PTY just before the link changed. It keeps that one.
+        set_link(&self.link, &self.name)
+    }
+
+    /// Whether nobody has the port open.
+    fn hung_up(&self) -> bool {
+        let mut fds = [PollFd::new(&self.pty, PollFlags::IN)];
+        poll(&mut fds, Some(&NO_WAIT)).is_err() || fds[0].revents().contains(PollFlags::HUP)
+    }
+
+    /// Whether a program locked the port and left before any look saw it.
+    fn left_locked(&self) -> bool {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&self.name)
+            .is_err_and(|e| e.kind() == io::ErrorKind::ResourceBusy)
+    }
+
     /// Pass on output that everyone may read.
     pub fn push(&mut self, data: &[u8]) {
-        if !self.open {
+        // The program may have come since the last look.
+        if !self.open && self.hung_up() {
             return;
         }
+        self.open = true;
+        self.used = true;
         if self.queue.len() + data.len() > QUEUE {
             if !self.behind {
                 eprintln!(

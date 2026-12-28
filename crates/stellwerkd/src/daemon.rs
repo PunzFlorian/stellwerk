@@ -322,11 +322,15 @@ impl<H: Hw> Discovery<H> {
         match attached {
             Ok(board) => {
                 self.generation += 1;
+                // Before an attach request is answered: its client may open the port next.
+                let port = Port::new(&self.shared.ports, id)
+                    .inspect_err(|e| eprintln!("board {id}: no virtual port: {e}"))
+                    .ok();
                 let (tx, rx) = mpsc::channel();
                 let (shared, owned_id, generation) =
                     (self.shared.clone(), id.to_owned(), self.generation);
                 let thread = std::thread::spawn(move || {
-                    board_thread(&owned_id, board, &rx, &shared, generation, epoch)
+                    board_thread(&owned_id, board, port, &rx, &shared, generation, epoch)
                 });
                 dev.chip = Some("esp32s3".into());
                 dev.kind = Kind::Attached {
@@ -492,14 +496,12 @@ fn publish_locked<K>(st: &mut State, devs: &HashMap<String, Dev<K>>) {
 fn board_thread(
     id: &str,
     mut board: Box<dyn Board>,
+    mut port: Option<Port>,
     inbox: &mpsc::Receiver<Msg>,
     shared: &Shared,
     generation: u64,
     epoch: u64,
 ) {
-    let mut port = Port::new(&shared.ports, id)
-        .inspect_err(|e| eprintln!("board {id}: no virtual port: {e}"))
-        .ok();
     // Every end but a requested one must report `Died`, a panic included: otherwise the
     // board stays listed as attached with nobody serving it.
     if let Err(error) = caught(|| serve_board(id, &mut *board, port.as_mut(), inbox, shared, epoch))

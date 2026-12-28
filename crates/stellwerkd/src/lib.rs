@@ -16,7 +16,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use tokio::net::UnixListener;
@@ -29,7 +29,7 @@ use hw::Hw;
 /// finish (a flash included) and drop every board. `usb_watch` rescans on USB hotplug
 /// events; without it, discovery rescans every `timing.backstop`.
 ///
-/// The virtual port of each board is `<listener's path, extension "ports">/<board id>`.
+/// The virtual port of each board is `<listener's path without ".sock">.ports/<board id>`.
 pub async fn serve<H: Hw>(
     listener: UnixListener,
     hw: H,
@@ -41,7 +41,7 @@ pub async fn serve<H: Hw>(
     let (events_tx, events_rx) = mpsc::channel();
     let address = listener.local_addr()?;
     let path = address.as_pathname().ok_or(io::ErrorKind::InvalidInput)?;
-    let ports = path.with_extension("ports");
+    let ports = ports_path(path);
     port::prepare_dir(&ports)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", ports.display())))?;
     let shared = Arc::new(Shared::new(events_tx.clone(), ports));
@@ -66,6 +66,17 @@ pub async fn serve<H: Hw>(
     let _ = events_tx.send(Event::Shutdown);
     let _ = tokio::task::spawn_blocking(move || discovery.join()).await;
     served
+}
+
+/// Only `.sock` is cut off: daemons on `stw.a` and `stw.b` must not share a directory.
+fn ports_path(socket: &Path) -> PathBuf {
+    let base = match socket.extension() {
+        Some(e) if e == "sock" => socket.with_extension(""),
+        _ => socket.to_owned(),
+    };
+    let mut path = base.into_os_string();
+    path.push(".ports");
+    path.into()
 }
 
 /// Rescan on every USB hotplug event. The discovery thread also rescans every 2 s, which

@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rustix::termios::{LocalModes, ioctl_tiocexcl, tcgetattr};
@@ -13,7 +14,7 @@ use stellwerk_core::{ReadPolicy, Token};
 
 use super::*;
 use crate::hw::{Board, Flashed, IdfImage, Result};
-use crate::port::{Port, prepare_dir};
+use crate::port::{Port, prepare_dir, set_link};
 
 /// Generous, for loaded CI machines; waits end as soon as their condition holds.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -209,6 +210,7 @@ async fn link_follows_the_board() {
     assert!(d.link().symlink_metadata().is_err(), "link after detach");
     gone(program, d.link()).await;
     d.call(Method::POST, &attach, None, None).await;
+    assert!(d.link().exists(), "no link after attach");
 
     let program = d.program().await;
     d.fake.world().devices.clear();
@@ -257,6 +259,111 @@ fn next_program_gets_nothing_old() {
     port.turn(None);
     assert_eq!(read_now(&mut next), b"new");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What happens between two looks of the daemon.
+#[test]
+fn short_visits_and_quick_reopens() {
+    let dir = ports_dir();
+    prepare_dir(&dir).unwrap();
+    let link = dir.join(B);
+    let mut port = Port::new(&dir, B).unwrap();
+
+    // Nobody saw this program, which locked the port and crashed.
+    let short = open(&link, 0);
+    ioctl_tiocexcl(&short).unwrap();
+    drop(short);
+    port.turn(None);
+    let mut program = open(&link, libc::O_NONBLOCK);
+    // Output that comes before the next look.
+    port.push(b"first");
+    assert_eq!(read_now(&mut program), b"first");
+
+    // A program closed the port, and opened it again while the daemon made a new one.
+    port.renew().unwrap();
+    port.push(b"second");
+    assert_eq!(read_now(&mut program), b"second");
+    let mut same = open(&link, libc::O_NONBLOCK);
+    port.push(b"third");
+    assert_eq!(read_now(&mut same), b"third");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only Linux changes the link")]
+fn changing_link_can_always_be_opened() {
+    let dir = ports_dir();
+    prepare_dir(&dir).unwrap();
+    let (link, to) = (dir.join(B), ["one", "two"].map(|f| dir.join(f)));
+    for to in &to {
+        fs::write(to, "").unwrap();
+        set_link(&link, to).unwrap();
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let opening = std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            File::open(&link).unwrap();
+        }
+    });
+    for i in 0..3000 {
+        set_link(&dir.join(B), &to[i % 2]).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    opening.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only Linux needs a new port")]
+fn failed_new_port_is_tried_again() {
+    let dir = ports_dir();
+    prepare_dir(&dir).unwrap();
+    let mut port = Port::new(&dir, B).unwrap();
+    let program = open(&dir.join(B), 0);
+    port.turn(None);
+    drop(program);
+    fs::remove_dir_all(&dir).unwrap();
+    fs::write(&dir, "in the way").unwrap();
+    port.turn(None);
+    fs::remove_file(&dir).unwrap();
+    port.turn(None);
+    let mut next = open(&dir.join(B), libc::O_NONBLOCK);
+    port.push(b"new");
+    assert_eq!(read_now(&mut next), b"new");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One daemon starts while the last one still removes its links.
+#[test]
+fn start_during_the_end_of_another() {
+    let dir = ports_dir();
+    prepare_dir(&dir).unwrap();
+    let ending = dir.clone();
+    let other = std::thread::spawn(move || {
+        for i in 0..3000 {
+            let link = ending.join(format!("b{}", i % 20));
+            let _ = symlink("/nowhere", &link);
+            let _ = fs::remove_file(&link);
+        }
+    });
+    while !other.is_finished() {
+        prepare_dir(&dir).unwrap();
+    }
+    other.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sockets_do_not_share_a_directory() {
+    for (socket, ports) in [
+        ("/t/stellwerk.sock", "/t/stellwerk.ports"),
+        ("/t/stw.a", "/t/stw.a.ports"),
+        ("/t/stw.b", "/t/stw.b.ports"),
+        ("/t/x.ports", "/t/x.ports.ports"),
+    ] {
+        assert_eq!(crate::ports_path(Path::new(socket)), Path::new(ports));
+    }
 }
 
 /// Another program's terminal can have the PTY name that a crashed daemon's link has.
