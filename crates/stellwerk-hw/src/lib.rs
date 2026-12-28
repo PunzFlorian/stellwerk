@@ -7,14 +7,14 @@ mod flash;
 mod otadata;
 
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
 use probe_rs::probe::{JtagAccess, Probe};
-use probe_rs::{Permissions, Session};
+use probe_rs::{MemoryInterface, Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
 use serialport::{ClearBuffer, SerialPort, SerialPortType, TTYPort};
 
@@ -30,6 +30,18 @@ const USB_SERIAL_JTAG_PID: u16 = 0x1001;
 /// that keeps moving may take longer, until the caller stops it; the board thread does
 /// nothing else meanwhile.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// After a cut-off write, the time slow firmware has to read what the board itself still
+/// holds: up to one [`PACKET`].
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// USB-Serial-JTAG registers of the ESP32-S3: the next received byte, and the status with
+/// a bit that is set while there is one.
+const EP1: u64 = 0x6003_8000;
+const EP1_CONF: u64 = 0x6003_8004;
+const OUT_EP_DATA_AVAIL: u32 = 1 << 2;
+/// The bytes of one USB packet, the most the board holds.
+const PACKET: usize = 64;
 
 /// `e` with its causes: the errors of probe-rs often say only which step failed. Leaves
 /// out a cause that the text has already.
@@ -58,7 +70,10 @@ pub struct Esp32Board {
     device: nusb::Device,
     // Each session gets a clone; the OS claim ends only when this one drops too.
     jtag: nusb::Interface,
-    pub cdc: TTYPort,
+    /// None only while [`Esp32Board::write`] reopens it, or if that failed.
+    cdc: Option<TTYPort>,
+    /// Serial output read before the port was reopened.
+    unread: Vec<u8>,
     pub cdc_path: String,
 }
 
@@ -188,7 +203,8 @@ impl Esp32Board {
             chip: "esp32s3".into(),
             device,
             jtag,
-            cdc,
+            cdc: Some(cdc),
+            unread: Vec::new(),
             cdc_path,
         })
     }
@@ -203,18 +219,66 @@ impl Esp32Board {
 
     /// Drop CDC input the OS has buffered but nobody has read yet.
     pub fn clear_input(&mut self) -> io::Result<()> {
-        Ok(self.cdc.clear(ClearBuffer::Input)?)
+        self.unread.clear();
+        Ok(self.cdc()?.clear(ClearBuffer::Input)?)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.unread.is_empty() {
+            let n = buf.len().min(self.unread.len());
+            buf[..n].copy_from_slice(&self.unread[..n]);
+            self.unread.drain(..n);
+            return Ok(n);
+        }
+        self.cdc()?.read(buf)
+    }
+
+    fn cdc(&mut self) -> io::Result<&mut TTYPort> {
+        self.cdc.as_mut().ok_or(io::ErrorKind::NotConnected.into())
     }
 
     /// Send `data` to the CDC port. `TimedOut`: the firmware stopped taking it, or `stop`
-    /// returned true first.
+    /// returned true first. Then this also reopens the port, see [`write_or_reopen`].
     pub fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
-        write_within(&mut self.cdc, data, WRITE_TIMEOUT, stop)
+        let open = || Ok(open_cdc(&self.serial)?.0);
+        write_or_reopen(
+            &mut self.cdc,
+            &mut self.unread,
+            data,
+            WRITE_TIMEOUT,
+            stop,
+            open,
+        )
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.with_session(|s| Ok(s.core(0)?.reset()?))
+        self.with_session(restart)
     }
+}
+
+/// Reset the board, and discard the serial input it was sent before: neither the reset nor
+/// closing the port clears what the board already holds.
+fn restart(session: &mut Session) -> Result<()> {
+    let mut core = session.core(0)?;
+    // `Core::reset` is these two steps, with this timeout.
+    core.reset_and_halt(Duration::from_millis(500))?;
+    let drained = drain(|register| Ok(core.read_word_32(register)?));
+    core.run()?;
+    drained
+}
+
+/// Read out the serial input the board holds, and what the USB driver sends after it, while
+/// the firmware is halted. `read` reads a register.
+fn drain(mut read: impl FnMut(u64) -> Result<u32>) -> Result<()> {
+    while read(EP1_CONF)? & OUT_EP_DATA_AVAIL != 0 {
+        // Reading on when it is empty does no harm.
+        for _ in 0..PACKET {
+            read(EP1)?;
+        }
+        // Until the next packet is there.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -269,10 +333,43 @@ fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
     }
 }
 
+/// [`write_within`]. After a `TimedOut`, close the port and `open` it again: closing makes
+/// the USB driver discard what it already took. It takes up to about 2 s on macOS, see
+/// [`Esp32Board`], and what the firmware prints meanwhile can get lost. What it printed
+/// before goes to `unread`. Up to one [`PACKET`] is on the board by then: the firmware may
+/// still read it, until [`restart`] discards it.
+fn write_or_reopen(
+    port: &mut Option<TTYPort>,
+    unread: &mut Vec<u8>,
+    data: &[u8],
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+    open: impl FnOnce() -> io::Result<TTYPort>,
+) -> io::Result<()> {
+    let cdc = port.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+    let result = write_within(cdc, data, limit, stop);
+    if matches!(&result, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+        // In parts: the driver hands on what it holds only as the tty's queue empties. The
+        // limit is for firmware that never stops printing.
+        let end = Instant::now() + Duration::from_millis(50);
+        let mut buf = [0; 4096];
+        while Instant::now() < end
+            && let Ok(n) = cdc.read(&mut buf)
+        {
+            unread.extend(&buf[..n]);
+        }
+        // First the close: the port is exclusive.
+        *port = None;
+        *port = Some(open()?);
+        std::thread::sleep(SETTLE);
+    }
+    result
+}
+
 /// Write `data` to a non-blocking `port` and wait until the OS has passed it on. Gives up
 /// after about `limit` in which no byte left the tty's queue, or once `stop` returns true.
 /// Both are `TimedOut`: the tty's queue is dropped, but not what the USB driver already
-/// took: on macOS about 3 KB reached the firmware after its next reset.
+/// took, about 3 KB on macOS.
 /// Not `flush()`: that is tcdrain, which has no timeout.
 fn write_within(
     port: &mut TTYPort,
@@ -352,6 +449,84 @@ mod tests {
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(port.bytes_to_write().unwrap(), 0);
+    }
+
+    #[test]
+    fn cut_off_write_reopens_the_port() {
+        use io::ErrorKind::TimedOut;
+        use std::io::Read;
+        let (mut far, port) = pty();
+        far.write_all(b"last words").unwrap();
+        let (_far2, port2) = pty();
+        let new = port2.as_raw_fd();
+        let mut port = Some(port);
+        let open = || {
+            let mut buf = [0; 4096];
+            loop {
+                match far.read(&mut buf) {
+                    Err(e) if e.kind() == TimedOut => panic!("the old port is still open"),
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            Ok(port2)
+        };
+        let limit = Duration::from_millis(300);
+        let mut unread = Vec::new();
+        let data = vec![b'x'; LARGE];
+        let e = write_or_reopen(&mut port, &mut unread, &data, limit, &|| false, open);
+        assert_eq!(e.unwrap_err().kind(), TimedOut);
+        assert_eq!(port.unwrap().as_raw_fd(), new);
+        assert_eq!(unread, b"last words");
+    }
+
+    #[test]
+    fn complete_write_keeps_the_port() {
+        use std::io::Read;
+        let (mut far, port) = pty();
+        let reader = std::thread::spawn(move || far.read(&mut [0; 16]).unwrap());
+        let open = || panic!("reopened");
+        let limit = Duration::from_secs(20);
+        let mut unread = Vec::new();
+        write_or_reopen(
+            &mut Some(port),
+            &mut unread,
+            b"hello",
+            limit,
+            &|| false,
+            open,
+        )
+        .unwrap();
+        assert_eq!(reader.join().unwrap(), 5);
+    }
+
+    /// Registers of a board whose USB driver still holds `left` bytes: (their number, reads).
+    fn drained(mut left: usize) -> (usize, usize) {
+        let mut held = left.min(PACKET);
+        let mut reads = 0;
+        drain(|register| {
+            reads += 1;
+            if register == EP1_CONF {
+                held = left.min(PACKET);
+                return Ok(if held > 0 { OUT_EP_DATA_AVAIL } else { 0 });
+            }
+            assert_eq!(register, EP1);
+            if held > 0 {
+                held -= 1;
+                left -= 1;
+            }
+            Ok(0)
+        })
+        .unwrap();
+        (left, reads)
+    }
+
+    #[test]
+    fn drain_reads_out_every_packet() {
+        assert_eq!(drained(1).0, 0);
+        assert_eq!(drained(2816).0, 0);
+        // A normal reset costs one register read.
+        assert_eq!(drained(0), (0, 1));
     }
 
     #[test]

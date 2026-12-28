@@ -138,7 +138,10 @@ While a flash, a reset or a serial write runs, the lease cannot be released, and
 live even if its time runs out. It then ends together with the operation, unless you
 renewed it. Ctrl-C on `stw flash` ends only the client: a flash that has started runs to
 its end. A serial write stops when its client disconnects, or when the lease time left at
-its start is used up.
+its start is used up. The board is free up to about 2 seconds later, when the rest of the
+input is discarded.
+
+`stw reset` and `stw flash` also discard input that the firmware has not read yet.
 
 `stw flash` makes sure that the bootloader starts the app it wrote. After an over-the-air
 update, `otadata` can select another OTA slot. If the bootloader starts the app's partition
@@ -197,8 +200,10 @@ wrong. Claim again; if someone else has the board by now, the claim says who.
 
 `serial write timed out, part of it may still arrive: the firmware is not reading its console, or too slowly for the time left on the lease`:
 the firmware took none of the input for 2 seconds, or not all of it in the lease time
-left when the write started. The board stays attached. A few
-kilobytes may still reach the firmware once it reads again, even after a reset.
+left when the write started. The board stays attached. The daemon discards the rest and
+reopens the serial port, up to about 2 seconds in which output of the board can get lost. Up
+to 64 bytes are on the board by then: they reach the firmware if it reads again before
+the next `stw reset` or `stw flash`.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.

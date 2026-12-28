@@ -197,6 +197,35 @@ async fn write_stops_when_the_lease_time_is_used_up() {
 }
 
 #[tokio::test]
+async fn next_holder_waits_until_the_port_is_reopened() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let write = d.hold("serial", &token).await;
+    d.fake.world().hold_reopen = true;
+    // The client is gone.
+    write.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(d.release(&token).await.1["code"], "running");
+    assert_eq!(d.claim_code().await, "busy");
+    let serial = format!("/boards/{B}/serial?wait_ms=10");
+    let (s, _, _) = d.call(Method::GET, &serial, None, None).await;
+    assert_eq!(s, StatusCode::OK);
+
+    {
+        let mut w = d.fake.world();
+        w.hold = false;
+        w.hold_reopen = false;
+    }
+    while d.release(&token).await.0 != StatusCode::NO_CONTENT {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let next = d.claim("public", 60).await;
+    d.reset_works(&next).await;
+    assert_eq!(d.fake.world().log, ["reopened", "reset"]);
+}
+
+#[tokio::test]
 async fn replug_during_an_operation_frees_the_lease_when_it_ends() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
