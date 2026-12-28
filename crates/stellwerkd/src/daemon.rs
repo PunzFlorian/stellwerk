@@ -8,6 +8,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -19,6 +20,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::error::ApiError;
 use crate::hw::{AttachError, Board, Error, Flashed, Hw, IdfImage, with_causes};
+use crate::port::Port;
 use crate::ring::Ring;
 
 /// A flash needs at least this much lease left when it starts.
@@ -31,14 +33,17 @@ pub struct Shared {
     pub events: mpsc::Sender<Event>,
     /// Becomes true on the first SIGTERM/SIGINT.
     pub shutdown: watch::Sender<bool>,
+    /// The directory with the links to the virtual ports.
+    pub ports: PathBuf,
 }
 
 impl Shared {
-    pub fn new(events: mpsc::Sender<Event>) -> Self {
+    pub fn new(events: mpsc::Sender<Event>, ports: PathBuf) -> Self {
         Self {
             state: Mutex::default(),
             events,
             shutdown: watch::Sender::new(false),
+            ports,
         }
     }
 
@@ -492,10 +497,15 @@ fn board_thread(
     generation: u64,
     epoch: u64,
 ) {
+    let mut port = Port::new(&shared.ports, id)
+        .inspect_err(|e| eprintln!("board {id}: no virtual port: {e}"))
+        .ok();
     // Every end but a requested one must report `Died`, a panic included: otherwise the
     // board stays listed as attached with nobody serving it.
-    if let Err(error) = caught(|| serve_board(id, &mut *board, inbox, shared, epoch)) {
+    if let Err(error) = caught(|| serve_board(id, &mut *board, port.as_mut(), inbox, shared, epoch))
+    {
         eprintln!("board {id}: {error}; re-attaching");
+        drop(port);
         drop(board);
         let _ = shared.events.send(Event::Died(id.to_owned(), generation));
     }
@@ -522,6 +532,7 @@ fn panicked(payload: &(dyn Any + Send)) -> String {
 pub(crate) fn serve_board(
     id: &str,
     board: &mut dyn Board,
+    mut port: Option<&mut Port>,
     inbox: &mpsc::Receiver<Msg>,
     shared: &Shared,
     mut last_epoch: u64,
@@ -544,11 +555,19 @@ pub(crate) fn serve_board(
             board
                 .clear_input()
                 .map_err(|e| format!("serial clear: {e}"))?;
+            if let Some(p) = &mut port {
+                p.clear();
+            }
         }
         last_epoch = epoch;
         // After the clear, which would also drop what the board prints in response.
         if let Some(cmd) = cmd {
             run(id, board, cmd, shared)?;
+            continue;
+        }
+        if let Some(p) = &mut port
+            && !p.turn(board.fd())
+        {
             continue;
         }
         match board.read(&mut buf) {
@@ -559,8 +578,16 @@ pub(crate) fn serve_board(
                 let ring = st.ring(id, now);
                 // A private lease started or ended during the read: these bytes may
                 // belong to the previous lease, so nobody gets them.
-                if ring.epoch == epoch {
-                    ring.push(&buf[..n]);
+                if ring.epoch != epoch {
+                    continue;
+                }
+                ring.push(&buf[..n]);
+                let private = ring.private;
+                drop(st);
+                if let Some(p) = &mut port
+                    && !private
+                {
+                    p.push(&buf[..n]);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}

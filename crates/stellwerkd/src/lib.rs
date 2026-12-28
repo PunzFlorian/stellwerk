@@ -7,6 +7,7 @@ mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod hw;
+mod port;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,8 @@ use hw::Hw;
 /// Serve the API on `listener` until `stop` completes, then let running requests
 /// finish (a flash included) and drop every board. `usb_watch` rescans on USB hotplug
 /// events; without it, discovery rescans every `timing.backstop`.
+///
+/// The virtual port of each board is `<listener's path, extension "ports">/<board id>`.
 pub async fn serve<H: Hw>(
     listener: UnixListener,
     hw: H,
@@ -36,7 +39,12 @@ pub async fn serve<H: Hw>(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let (events_tx, events_rx) = mpsc::channel();
-    let shared = Arc::new(Shared::new(events_tx.clone()));
+    let address = listener.local_addr()?;
+    let path = address.as_pathname().ok_or(io::ErrorKind::InvalidInput)?;
+    let ports = path.with_extension("ports");
+    port::prepare_dir(&ports)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", ports.display())))?;
+    let shared = Arc::new(Shared::new(events_tx.clone(), ports));
     let discovery = daemon::spawn_discovery(hw, shared.clone(), events_rx, timing, auto);
     if usb_watch {
         watch_usb(events_tx.clone());

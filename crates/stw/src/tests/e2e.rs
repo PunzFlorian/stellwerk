@@ -159,6 +159,7 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.served.abort();
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(self.path.with_extension("ports"));
     }
 }
 

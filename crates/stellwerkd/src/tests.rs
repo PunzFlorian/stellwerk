@@ -4,6 +4,8 @@
 //! here, one file per topic. Tests that run the built binary go to the crate's `tests/`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -19,6 +21,7 @@ use crate::fake::{Behaviour, Fake, TIMING};
 mod board;
 mod flash;
 mod leasing;
+mod port;
 mod serial;
 mod socket;
 
@@ -30,6 +33,26 @@ struct Daemon {
     shared: Arc<Shared>,
 }
 
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Again if a board thread, which still runs, made a link meanwhile.
+        for _ in 0..100 {
+            if std::fs::remove_dir_all(&self.shared.ports).is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+/// A path for a directory with links to ports.
+fn ports_dir() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("stellwerkd-{}-{n}.ports", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn start(devices: &[(&str, u32, Behaviour)], auto: bool) -> Daemon {
     let fake = Fake::default();
     fake.world().devices = devices
@@ -37,7 +60,9 @@ fn start(devices: &[(&str, u32, Behaviour)], auto: bool) -> Daemon {
         .map(|(s, k, b)| (s.to_string(), *k, *b))
         .collect();
     let (tx, rx) = mpsc::channel();
-    let shared = Arc::new(Shared::new(tx));
+    let ports = ports_dir();
+    crate::port::prepare_dir(&ports).unwrap();
+    let shared = Arc::new(Shared::new(tx, ports));
     daemon::spawn_discovery(fake.clone(), shared.clone(), rx, TIMING, auto);
     Daemon {
         app: crate::api::router(shared.clone()),

@@ -140,7 +140,7 @@ fn private_ring_cleared_on_passive_expiry() {
     use std::time::Instant;
     use stellwerk_core::ReadPolicy;
     let (tx, _rx) = mpsc::channel();
-    let shared = Shared::new(tx);
+    let shared = Shared::new(tx, "".into());
     let mut st = shared.lock();
     let t0 = Instant::now();
     st.reg.reconcile([B]);
@@ -173,7 +173,7 @@ fn serve_after_claim(reset: bool) -> (Vec<u8>, Vec<String>) {
     fake.world().input.extend(b"secret");
     let mut board = fake.attach(1).ok().unwrap();
     let (events, _events_rx) = mpsc::channel();
-    let shared = Shared::new(events);
+    let shared = Shared::new(events, "".into());
     let epoch = {
         let mut st = shared.lock();
         let now = Instant::now();
@@ -199,7 +199,7 @@ fn serve_after_claim(reset: bool) -> (Vec<u8>, Vec<String>) {
     std::thread::scope(|s| {
         let serving = s.spawn(|| {
             let inbox = inbox; // Moved in: a Receiver cannot be shared.
-            daemon::serve_board(B, &mut *board, &inbox, &shared, epoch)
+            daemon::serve_board(B, &mut *board, None, &inbox, &shared, epoch)
         });
         if reset {
             while fake.world().started == 0 && !serving.is_finished() {
