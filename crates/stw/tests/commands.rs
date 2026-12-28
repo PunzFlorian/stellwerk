@@ -25,6 +25,7 @@ struct Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir_all(self.socket.with_extension("ports"));
         let _ = std::fs::remove_dir_all(&self.config);
     }
 }

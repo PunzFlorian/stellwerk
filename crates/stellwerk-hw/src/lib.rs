@@ -8,7 +8,7 @@ mod otadata;
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -239,6 +239,11 @@ impl Esp32Board {
         self.cdc()?.read(buf)
     }
 
+    /// The CDC port, to wait for output. None if [`Esp32Board::read`] would not wait.
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        wait_fd(&self.cdc, &self.unread)
+    }
+
     fn cdc(&mut self) -> io::Result<&mut TTYPort> {
         self.cdc.as_mut().ok_or(io::ErrorKind::NotConnected.into())
     }
@@ -343,6 +348,12 @@ fn set_nonblocking(port: &TTYPort) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+fn wait_fd<'a>(port: &'a Option<TTYPort>, unread: &[u8]) -> Option<BorrowedFd<'a>> {
+    let port = port.as_ref().filter(|_| unread.is_empty())?;
+    // SAFETY: `port` keeps the descriptor open for as long as it is borrowed.
+    Some(unsafe { BorrowedFd::borrow_raw(port.as_raw_fd()) })
 }
 
 /// [`write_within`]. After a `TimedOut`, close the port and `open` it again: closing makes
@@ -498,8 +509,10 @@ mod tests {
         let data = vec![b'x'; LARGE];
         let e = write_or_reopen(&mut port, &mut unread, &data, limit, &|| false, open);
         assert_eq!(e.unwrap_err().kind(), TimedOut);
-        assert_eq!(port.unwrap().as_raw_fd(), new);
         assert_eq!(unread, b"last words");
+        // A wait for the port would not see what is left to read.
+        assert!(wait_fd(&port, &unread).is_none());
+        assert_eq!(wait_fd(&port, b"").unwrap().as_raw_fd(), new);
     }
 
     #[test]

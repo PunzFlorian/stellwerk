@@ -51,19 +51,7 @@ async fn replug_with_new_device_id_reattaches() {
     d.wait_state(B, "attached").await;
     let token = d.claim("public", 600).await;
     d.fake.world().devices[0].1 = 2;
-    for _ in 0..300 {
-        if d.fake.world().attaches == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(d.fake.world().attaches, 2);
-    d.wait_state(B, "attached").await;
-    let reset = format!("/boards/{B}/reset");
-    assert_eq!(
-        d.call(Method::POST, &reset, Some(&token), None).await.0,
-        StatusCode::NO_CONTENT
-    );
+    d.wait_reattached(&token).await;
 }
 
 #[tokio::test]

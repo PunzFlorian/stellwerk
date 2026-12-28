@@ -1,6 +1,7 @@
 //! The daemon's view of the hardware, so tests can run it on a fake.
 
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::time::Duration;
 
 use stellwerk_hw::Esp32Board;
@@ -22,6 +23,9 @@ pub trait Board: Send {
     fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()>;
     /// Drop serial input the OS has buffered but the daemon has not read yet.
     fn clear_input(&mut self) -> io::Result<()>;
+    /// The serial port, to wait for output together with something else. None if a read
+    /// does not wait: old output is left, or the port is gone. A write can change it.
+    fn fd(&self) -> Option<BorrowedFd<'_>>;
 }
 
 pub trait Hw: Send + 'static {
@@ -72,5 +76,9 @@ impl Board for Esp32Board {
 
     fn clear_input(&mut self) -> io::Result<()> {
         Esp32Board::clear_input(self)
+    }
+
+    fn fd(&self) -> Option<BorrowedFd<'_>> {
+        Esp32Board::fd(self)
     }
 }
