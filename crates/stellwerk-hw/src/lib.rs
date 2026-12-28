@@ -42,6 +42,8 @@ const EP1_CONF: u64 = 0x6003_8004;
 const OUT_EP_DATA_AVAIL: u32 = 1 << 2;
 /// The bytes of one USB packet, the most the board holds.
 const PACKET: usize = 64;
+/// The most packets [`drain`] reads, about 8 s. The macOS driver was measured to hold 44.
+const DRAIN_LIMIT: usize = 100;
 
 /// `e` with its causes: the errors of probe-rs often say only which step failed. Leaves
 /// out a cause that the text has already.
@@ -262,15 +264,21 @@ fn restart(session: &mut Session) -> Result<()> {
     let mut core = session.core(0)?;
     // `Core::reset` is these two steps, with this timeout.
     core.reset_and_halt(Duration::from_millis(500))?;
-    let drained = drain(|register| Ok(core.read_word_32(register)?));
-    core.run()?;
-    drained
+    // Only a warning: the reset works, and a flash before it did too.
+    if let Err(e) = drain(|register| Ok(core.read_word_32(register)?)) {
+        eprintln!("serial input from before the reset may still reach the firmware: {e}");
+    }
+    Ok(core.run()?)
 }
 
 /// Read out the serial input the board holds, and what the USB driver sends after it, while
-/// the firmware is halted. `read` reads a register.
+/// the firmware is halted. `read` reads a register. Gives up after [`DRAIN_LIMIT`] packets,
+/// for example if a bad JTAG read makes the status bit look set for good.
 fn drain(mut read: impl FnMut(u64) -> Result<u32>) -> Result<()> {
-    while read(EP1_CONF)? & OUT_EP_DATA_AVAIL != 0 {
+    for _ in 0..DRAIN_LIMIT {
+        if read(EP1_CONF)? & OUT_EP_DATA_AVAIL == 0 {
+            return Ok(());
+        }
         // Reading on when it is empty does no harm.
         for _ in 0..PACKET {
             read(EP1)?;
@@ -278,7 +286,7 @@ fn drain(mut read: impl FnMut(u64) -> Result<u32>) -> Result<()> {
         // Until the next packet is there.
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Err("the board still reports unread input".into())
 }
 
 /// A TAP reset leaves IDCODE in every TAP's instruction register; one DR scan then
@@ -521,6 +529,11 @@ mod tests {
         assert_eq!(drained(2816).0, 0);
         // A normal reset costs one register read.
         assert_eq!(drained(0), (0, 1));
+    }
+
+    #[test]
+    fn drain_gives_up_if_the_status_never_clears() {
+        drain(|_| Ok(u32::MAX)).unwrap_err();
     }
 
     #[test]
