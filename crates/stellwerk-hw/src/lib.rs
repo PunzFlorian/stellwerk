@@ -484,12 +484,14 @@ mod tests {
     fn complete_write_keeps_the_port() {
         use std::io::Read;
         let (mut far, port) = pty();
+        // Open until the reader is done.
+        let mut port = Some(port);
         let reader = std::thread::spawn(move || far.read(&mut [0; 16]).unwrap());
         let open = || panic!("reopened");
         let limit = Duration::from_secs(20);
         let mut unread = Vec::new();
         write_or_reopen(
-            &mut Some(port),
+            &mut port,
             &mut unread,
             b"hello",
             limit,
