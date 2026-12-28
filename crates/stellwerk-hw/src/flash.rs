@@ -156,7 +156,7 @@ impl Chip for Session {
     }
 
     fn reset(&mut self) -> Result<()> {
-        Ok(self.core(0)?.reset()?)
+        crate::restart(self)
     }
 }
 

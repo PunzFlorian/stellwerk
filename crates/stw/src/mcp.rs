@@ -42,6 +42,8 @@ const MAX_BYTES: usize = 16 * 1024;
 const MAX_MAX_BYTES: usize = 64 * 1024;
 /// Longest the server waits for its leases to be released when it stops.
 const RELEASE_ALL: Duration = Duration::from_secs(5);
+/// Pause before a release refused during an operation is tried again.
+const RETRY: Duration = Duration::from_millis(100);
 
 /// Ok: JSON text. Err: an [`ErrorBody`] as JSON text, sent as a tool error.
 type ToolResult = Result<String, String>;
@@ -656,8 +658,15 @@ impl Server {
             h.renewer.abort();
             let c = self.c.clone();
             set.spawn(async move {
-                if let Err(e) = c.release(&board, &h.token).await {
-                    eprintln!("stw mcp: release {board}: {e}");
+                loop {
+                    match c.release(&board, &h.token).await {
+                        // Such as a serial write that this exit cut off.
+                        Err(client::Error::Api(b)) if b.code == "running" => {
+                            tokio::time::sleep(RETRY).await;
+                        }
+                        Err(e) => break eprintln!("stw mcp: release {board}: {e}"),
+                        Ok(()) => break,
+                    }
                 }
                 // Only now: closing the line of a lease not renewed yet ends the lease.
                 drop(h);

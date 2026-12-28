@@ -59,6 +59,8 @@ pub struct World {
     pub block_write: bool,
     /// Commands on the board wait while this is set; a serial write can still be stopped.
     pub hold: bool,
+    /// A stopped serial write waits while this is set, like one that reopens the port.
+    pub hold_reopen: bool,
     /// Commands that reached the board.
     pub started: u32,
     /// The next serial read panics.
@@ -204,6 +206,10 @@ impl Board for FakeBoard {
 
     fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
         if !self.0.begin(stop) {
+            while self.0.world().hold_reopen {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.0.world().log.push("reopened".into());
             return Err(io::ErrorKind::TimedOut.into());
         }
         let text = String::from_utf8_lossy(data).into_owned();

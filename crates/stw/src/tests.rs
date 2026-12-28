@@ -61,7 +61,8 @@ fn authed(h: &HeaderMap) -> bool {
 }
 
 /// A fake stellwerkd: board `ID` is free, board `AA:busy` is held by `alice`, board
-/// `plain` answers attach with a non-JSON error, board `AA:flaky` loses its lease.
+/// `plain` answers attach with a non-JSON error, board `AA:flaky` loses its lease, board
+/// `AA:running` refuses the first two releases.
 fn fake(log: Log) -> Router {
     Router::new()
         .route(
@@ -121,7 +122,12 @@ fn fake(log: Log) -> Router {
                     Json(l).into_response()
                 },
             )
-            .delete(|State(log): State<Log>, h: HeaderMap| async move {
+            .delete(|State(log): State<Log>, UrlPath(id): UrlPath<String>, h: HeaderMap| async move {
+                let refused = |l: &Vec<String>| l.iter().filter(|e| *e == "refused").count();
+                if id == "AA:running" && refused(&log.lock().unwrap()) < 2 {
+                    log.lock().unwrap().push("refused".into());
+                    return err(StatusCode::CONFLICT, "running", None);
+                }
                 match authed(&h) {
                     true => {
                         log.lock().unwrap().push("release".into());
