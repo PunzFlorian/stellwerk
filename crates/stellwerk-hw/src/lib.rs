@@ -490,15 +490,7 @@ mod tests {
         let open = || panic!("reopened");
         let limit = Duration::from_secs(20);
         let mut unread = Vec::new();
-        write_or_reopen(
-            &mut port,
-            &mut unread,
-            b"hello",
-            limit,
-            &|| false,
-            open,
-        )
-        .unwrap();
+        write_or_reopen(&mut port, &mut unread, b"hello", limit, &|| false, open).unwrap();
         assert_eq!(reader.join().unwrap(), 5);
     }
 
