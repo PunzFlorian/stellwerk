@@ -31,6 +31,10 @@ const USB_SERIAL_JTAG_PID: u16 = 0x1001;
 /// nothing else meanwhile.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long opening the port again is tried after a cut-off write. If it fails, the board
+/// has to be attached again.
+const REOPEN: Duration = Duration::from_secs(1);
+
 /// After a cut-off write, the time slow firmware has to read what the board itself still
 /// holds: up to one [`PACKET`].
 const SETTLE: Duration = Duration::from_millis(100);
@@ -352,7 +356,7 @@ fn write_or_reopen(
     data: &[u8],
     limit: Duration,
     stop: &dyn Fn() -> bool,
-    open: impl FnOnce() -> io::Result<TTYPort>,
+    mut open: impl FnMut() -> io::Result<TTYPort>,
 ) -> io::Result<()> {
     let cdc = port.as_mut().ok_or(io::ErrorKind::NotConnected)?;
     let result = write_within(cdc, data, limit, stop);
@@ -368,7 +372,14 @@ fn write_or_reopen(
         }
         // First the close: the port is exclusive.
         *port = None;
-        *port = Some(open()?);
+        let deadline = Instant::now() + REOPEN;
+        *port = loop {
+            match open() {
+                Ok(p) => break Some(p),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
         std::thread::sleep(SETTLE);
     }
     result
@@ -467,7 +478,7 @@ mod tests {
         far.write_all(b"last words").unwrap();
         let (_far2, port2) = pty();
         let new = port2.as_raw_fd();
-        let mut port = Some(port);
+        let (mut port, mut port2, mut tries) = (Some(port), Some(port2), 0);
         let open = || {
             let mut buf = [0; 4096];
             loop {
@@ -477,7 +488,10 @@ mod tests {
                     Ok(_) => {}
                 }
             }
-            Ok(port2)
+            // The first try fails.
+            tries += 1;
+            let port2 = if tries > 1 { port2.take() } else { None };
+            port2.ok_or(io::ErrorKind::NotFound.into())
         };
         let limit = Duration::from_millis(300);
         let mut unread = Vec::new();

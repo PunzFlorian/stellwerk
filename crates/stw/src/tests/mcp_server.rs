@@ -157,6 +157,18 @@ async fn mcp_reports_lost_and_idle_leases() {
 }
 
 #[tokio::test]
+async fn mcp_tries_a_refused_release_again_when_it_stops() {
+    let (c, path, log) = serve_logged().await;
+    let mut m = McpClient::start(c, mcp::IDLE).await;
+    let claim = json!({"board": "AA:running", "purpose": "x"});
+    m.call("claim_board", claim).await.unwrap();
+    m.close().await;
+    assert_eq!(count(&log, "refused"), 2);
+    assert_eq!(count(&log, "release"), 1);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn mcp_without_daemon_is_unreachable() {
     let path = std::env::temp_dir().join(format!("stw-{}-mcp-none.sock", std::process::id()));
     let mut m = McpClient::start(Client::new(path).unwrap(), mcp::IDLE).await;
