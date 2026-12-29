@@ -593,14 +593,14 @@ mod tests {
         let (mut far, mut port) = pty();
         let data: Vec<u8> = (0..LARGE).map(|i| (i % 251) as u8).collect();
         let start = Instant::now();
-        let mut sent = 0;
-        while let n @ 1.. = write_now(&mut port, &data[sent..]).unwrap() {
+        let (mut sent, mut refused) = (0, 0);
+        // On Linux, a full pty may take a little more a moment later.
+        while refused < 100 {
+            let n = write_now(&mut port, &data[sent..]).unwrap();
             sent += n;
+            refused += usize::from(n == 0);
         }
         assert!(sent < LARGE);
-        for _ in 0..100 {
-            assert_eq!(write_now(&mut port, b"x").unwrap(), 0);
-        }
         // With the timeout of a read, this would take 10 s.
         assert!(start.elapsed() < Duration::from_secs(5));
         let mut got = vec![0; sent];
