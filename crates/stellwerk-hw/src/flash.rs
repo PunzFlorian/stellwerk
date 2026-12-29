@@ -44,6 +44,7 @@ impl Esp32Board {
     /// sectors the image covers and, if it selects another app, the one of `otadata`.
     pub fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
         let chip = self.chip.clone();
+        self.before_restart()?;
         self.with_session(|s| match check_image(&chip, image) {
             Ok((table, app)) => flash(s, &table, image, &app),
             Err(e) => not_written(s, e),

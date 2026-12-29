@@ -40,10 +40,12 @@ const USAGE: &str = "usage:
 $XDG_CONFIG_HOME or ~/.config, or from a file included there. Durations: Ns or Nm; --ttl at most 10m.
 flash takes a missing --bootloader or --partitions from stellwerk.toml in the directory of the ELF
 or above. Without --app-partition the app goes to factory, or ota_0 if there is no factory partition.
-claim prints the token. With --wait it waits in line for a busy board, without a duration for as
-long as it takes. mcp serves MCP on stdio. wait ends when it is the turn of an agent that waits
-over MCP; its claim_board names <wait>. The socket is $STELLWERK_SOCKET, else stellwerk.sock in
-$TMPDIR (macOS) or $XDG_RUNTIME_DIR. Exit code: 3 if the board is busy, 1 on any other error.";
+claim prints the token. A program on the board's virtual serial port can still send to the board,
+unless the lease is --private; then nobody else can read the output either. With --wait it waits
+in line for a busy board, without a duration for as long as it takes. mcp serves MCP on stdio.
+wait ends when it is the turn of an agent that waits over MCP; its claim_board names <wait>. The
+socket is $STELLWERK_SOCKET, else stellwerk.sock in $TMPDIR (macOS) or $XDG_RUNTIME_DIR.
+Exit code: 3 if the board is busy, 1 on any other error.";
 
 /// Flags that take a value. `--private` takes none, `--wait` an optional duration.
 const VALUE_FLAGS: &[&str] = &[

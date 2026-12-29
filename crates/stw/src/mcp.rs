@@ -104,7 +104,8 @@ struct Claim {
     board: String,
     /// What the board is used for; shown to others who find it busy.
     purpose: String,
-    /// Only this server may read the board's serial output. Default false.
+    /// Nobody else may read the board's serial output or send to it through its serial
+    /// port. Default false.
     #[serde(default)]
     private: bool,
     /// If the board is busy, wait in line for it. Default false.
@@ -193,8 +194,10 @@ impl Server {
         ok(json!(boards))
     }
 
-    /// Claim exclusive use of a board. The server keeps the lease alive by itself
-    /// while you keep using the board; call release_board when done. The lease is
+    /// Claim a board: nobody else can claim, flash or reset it. With public output, the
+    /// default, a program connected to the board's serial port can still send to the board
+    /// and change things while you work. Claim it with `private` if nothing else may talk
+    /// to it. The server keeps the lease alive by itself while you keep using the board; call release_board when done. The lease is
     /// released after 10 minutes without a tool call on that board. If the board is
     /// busy, the error names who holds it and for what. Claiming a board again keeps
     /// its lease, with the purpose and privacy of the first claim; to make a public
@@ -442,7 +445,9 @@ impl Server {
         }))
     }
 
-    /// Send text to a claimed board's serial input.
+    /// Send text to a claimed board's serial input. Refused with code `port_in_use` under a
+    /// public lease while a program is connected to the board's serial port; to send then,
+    /// call release_board, then claim_board with `private`.
     #[tool]
     async fn serial_write(&self, Parameters(mut a): Parameters<Write>) -> ToolResult {
         a.board = self.serial(&a.board).await?;

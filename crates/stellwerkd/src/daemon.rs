@@ -9,9 +9,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stellwerk_core::{LeaseError, ReadPolicy, Registry, Token};
@@ -552,25 +553,42 @@ pub(crate) fn serve_board(
             st.ring(id, now).epoch
         };
         // The ring was cleared (a private lease started or ended): bytes still in the
-        // tty buffer belong to the old lease, so drop them too.
+        // tty buffer belong to the old lease, so drop them too. The same goes for what the
+        // program wrote.
         if last_epoch != epoch {
-            board
-                .clear_input()
-                .map_err(|e| format!("serial clear: {e}"))?;
             if let Some(p) = &mut port {
                 p.clear();
+                p.drop_input();
             }
+            board
+                .discard_sent()
+                .and_then(|()| board.clear_input())
+                .map_err(|e| format!("serial clear: {e}"))?;
         }
         last_epoch = epoch;
         // After the clear, which would also drop what the board prints in response.
         if let Some(cmd) = cmd {
-            run(id, board, cmd, shared)?;
+            run(id, board, port.as_deref_mut(), cmd, shared)?;
             continue;
         }
-        if let Some(p) = &mut port
-            && !p.turn(board.fd())
-        {
-            continue;
+        if let Some(p) = &mut port {
+            let output = p.turn(board.fd());
+            if !p.input.is_empty() {
+                // Check and send under one lock, so nothing is sent after a private claim.
+                let mut st = shared.lock();
+                let ring = st.ring(id, Instant::now());
+                if ring.private {
+                    p.input.clear();
+                } else if ring.epoch == epoch {
+                    let n = board
+                        .try_write(&p.input)
+                        .map_err(|e| format!("serial write failed: {e}"))?;
+                    p.input.drain(..n);
+                }
+            }
+            if !output {
+                continue;
+            }
         }
         match board.read(&mut buf) {
             Ok(0) => return Err("serial port closed".into()),
@@ -598,8 +616,17 @@ pub(crate) fn serve_board(
     }
 }
 
+/// Outer error: the hardware failed. Inner: refused, the board is fine.
+type OpResult = Result<Result<Option<String>, ApiError>, String>;
+
 /// Run one command. An `Err` is a hardware error: the caller drops the board.
-fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(), String> {
+fn run(
+    id: &str,
+    board: &mut dyn Board,
+    mut port: Option<&mut Port>,
+    cmd: Cmd,
+    shared: &Shared,
+) -> Result<(), String> {
     // The client disconnected while the command was queued.
     if cmd.reply.is_closed() {
         return Ok(());
@@ -609,6 +636,12 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
         (_, Err(LeaseError::Absent)) => Err(ApiError::absent(id)),
         (_, Err(e)) => Err(e.into()),
         (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Err(ApiError::lease_expiring(left)),
+        // Two writers would mix their input.
+        (Op::Write(_), Ok(_))
+            if !st.private(id, now) && port.as_ref().is_some_and(|p| !p.hung_up()) =>
+        {
+            Err(ApiError::port_in_use())
+        }
         (_, Ok(left)) => Ok(left),
     };
     let start = || {
@@ -636,28 +669,46 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     // Only a serial write can stop halfway. Without this, firmware that reads slowly
     // could hold the board past the lease for as long as it likes.
     let stop = || cmd.reply.is_closed() || Instant::now() >= expires_at;
-    // Outer error: the hardware failed. Inner: refused, the board is fine.
-    let result: Result<Result<Option<String>, ApiError>, String> = match &cmd.op {
-        Op::Flash(image) => caught(|| {
-            board.flash(image).map(|f| match f {
-                Flashed::Done(note) => Ok(note),
-                Flashed::Refused(why) => Err(ApiError::would_not_start(&why)),
-                Flashed::Failed(why) => Err(ApiError::hardware(format!(
-                    "nothing written, board restarted: {why}"
-                ))),
+    let result: OpResult = match &cmd.op {
+        Op::Flash(image) => without_input(port, || {
+            caught(|| {
+                board.flash(image).map(|f| match f {
+                    Flashed::Done(note) => Ok(note),
+                    Flashed::Refused(why) => Err(ApiError::would_not_start(&why)),
+                    Flashed::Failed(why) => Err(ApiError::hardware(format!(
+                        "nothing written, board restarted: {why}"
+                    ))),
+                })
             })
         })
         .map_err(|e| format!("flash state unknown: {e}")),
-        Op::Reset => {
-            caught(|| board.reset().map(|()| Ok(None))).map_err(|e| format!("reset failed: {e}"))
-        }
-        Op::Write(data) => caught(|| match board.write(data, &stop) {
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                Ok(Err(ApiError::write_timeout()))
+        Op::Reset => without_input(port, || caught(|| board.reset().map(|()| Ok(None))))
+            .map_err(|e| format!("reset failed: {e}")),
+        Op::Write(data) => {
+            // First what a program wrote before it left.
+            let mut all = Vec::new();
+            if let Some(p) = &mut port
+                && !shared.lock().private(id, Instant::now())
+            {
+                p.read_rest();
+                all.append(&mut p.input);
             }
-            r => r.map(|()| Ok(None)),
-        })
-        .map_err(|e| format!("serial write failed: {e}")),
+            caught(|| {
+                if !all.is_empty() {
+                    // Not with `write`: `discard_sent` covers only what `try_write` sent.
+                    let sent = board.try_write(&all)?;
+                    all.drain(..sent);
+                }
+                all.extend(data);
+                match board.write(&all, &stop) {
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        Ok(Err(ApiError::write_timeout()))
+                    }
+                    r => r.map(|()| Ok(None)),
+                }
+            })
+            .map_err(|e| format!("serial write failed: {e}"))
+        }
     };
     // Before the reply, so a client that releases right after it is not refused.
     shared.lock().reg.end(id, &cmd.token);
@@ -667,4 +718,33 @@ fn run(id: &str, board: &mut dyn Board, cmd: Cmd, shared: &Shared) -> Result<(),
     };
     let _ = cmd.reply.send(reply);
     end
+}
+
+/// Run `op`, and throw away what the program on `port` writes meanwhile. Not only at the end:
+/// the program would wait halfway through a message, and send the rest of it to the firmware
+/// that runs then.
+fn without_input(port: Option<&mut Port>, op: impl FnOnce() -> OpResult) -> OpResult {
+    let Some(port) = port else { return op() };
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        // `s.spawn` would panic instead, and the lease would never end.
+        let dropping = thread::Builder::new().spawn_scoped(s, || {
+            while !done.load(Ordering::Acquire) {
+                port.drop_input();
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            port.drop_input();
+        });
+        let dropping = match dropping {
+            Ok(t) => t,
+            Err(e) => {
+                let why = format!("nothing done, cannot start a thread: {e}");
+                return Ok(Err(ApiError::hardware(why)));
+            }
+        };
+        let result = op();
+        done.store(true, Ordering::Release);
+        dropping.thread().unpark();
+        result
+    })
 }

@@ -13,6 +13,7 @@ use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
+use nusb::transfer::{ControlIn, ControlType, Recipient};
 use probe_rs::probe::{JtagAccess, Probe};
 use probe_rs::{MemoryInterface, Permissions, Session};
 use probe_rs_espressif::espusbjtag::EspUsbJtag;
@@ -31,13 +32,16 @@ const USB_SERIAL_JTAG_PID: u16 = 0x1001;
 /// nothing else meanwhile.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long opening the port again is tried after a cut-off write. If it fails, the board
+/// How long opening the port again is tried after closing it. If it fails, the board
 /// has to be attached again.
 const REOPEN: Duration = Duration::from_secs(1);
 
 /// After a cut-off write, the time slow firmware has to read what the board itself still
 /// holds: up to one [`PACKET`].
 const SETTLE: Duration = Duration::from_millis(100);
+
+/// The longest read of the serial port.
+const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// USB-Serial-JTAG registers of the ESP32-S3: the next received byte, and the status with
 /// a bit that is set while there is one.
@@ -76,10 +80,12 @@ pub struct Esp32Board {
     device: nusb::Device,
     // Each session gets a clone; the OS claim ends only when this one drops too.
     jtag: nusb::Interface,
-    /// None only while [`Esp32Board::write`] reopens it, or if that failed.
+    /// None only while it is reopened, or if that failed.
     cdc: Option<TTYPort>,
     /// Serial output read before the port was reopened.
     unread: Vec<u8>,
+    /// [`Esp32Board::try_write`] sent something, which the USB driver may still hold.
+    sent: bool,
     pub cdc_path: String,
 }
 
@@ -211,6 +217,7 @@ impl Esp32Board {
             jtag,
             cdc: Some(cdc),
             unread: Vec::new(),
+            sent: false,
             cdc_path,
         })
     }
@@ -262,8 +269,56 @@ impl Esp32Board {
         )
     }
 
+    /// Send what the tty takes of `data` right now, without waiting.
+    pub fn try_write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = write_now(self.cdc()?, data)?;
+        self.sent |= n > 0;
+        Ok(n)
+    }
+
+    /// Discard what [`Esp32Board::try_write`] sent and the firmware has not read, but for up
+    /// to one [`PACKET`] on the board. Nothing tells what the USB driver still holds, so this
+    /// reopens the port whenever something was sent since the last time.
+    pub fn discard_sent(&mut self) -> io::Result<()> {
+        if self.sent {
+            self.reopen()?;
+            std::thread::sleep(SETTLE);
+        }
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> io::Result<()> {
+        self.cdc()?.clear(ClearBuffer::Output)?;
+        // The ~2 s that the first control request after a JTAG session waits, see
+        // [`Esp32Board`], are gone after any request that is not from the CDC driver. This
+        // one asks for the device status. If it fails, only the close takes longer.
+        let status = ControlIn {
+            control_type: ControlType::Standard,
+            recipient: Recipient::Device,
+            request: 0,
+            value: 0,
+            index: 0,
+            length: 2,
+        };
+        let _ = self.jtag.control_in(status, REOPEN).wait();
+        reopen(&mut self.cdc, || Ok(open_cdc(&self.serial)?.0))?;
+        self.sent = false;
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<()> {
+        self.before_restart()?;
         self.with_session(restart)
+    }
+
+    /// Call before a [`restart`]: it can read out what the USB driver holds, but that is slow.
+    fn before_restart(&mut self) -> io::Result<()> {
+        if !self.sent {
+            return Ok(());
+        }
+        let cdc = self.cdc.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        save_output(cdc, &mut self.unread);
+        self.reopen()
     }
 }
 
@@ -328,7 +383,7 @@ fn open_cdc(serial: &str) -> serialport::Result<(TTYPort, String)> {
     // serialport opens exclusive by default on unix (TIOCEXCL). Never try_clone it:
     // dropping any clone runs TIOCNXCL and ends exclusivity for the whole tty.
     let cdc = serialport::new(&path, 115_200)
-        .timeout(Duration::from_millis(100))
+        .timeout(READ_TIMEOUT)
         .open_native()?;
     set_nonblocking(&cdc)?;
     Ok((cdc, path))
@@ -367,33 +422,60 @@ fn write_or_reopen(
     data: &[u8],
     limit: Duration,
     stop: &dyn Fn() -> bool,
-    mut open: impl FnMut() -> io::Result<TTYPort>,
+    open: impl FnMut() -> io::Result<TTYPort>,
 ) -> io::Result<()> {
     let cdc = port.as_mut().ok_or(io::ErrorKind::NotConnected)?;
     let result = write_within(cdc, data, limit, stop);
     if matches!(&result, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
-        // In parts: the driver hands on what it holds only as the tty's queue empties. The
-        // limit is for firmware that never stops printing.
-        let end = Instant::now() + Duration::from_millis(50);
-        let mut buf = [0; 4096];
-        while Instant::now() < end
-            && let Ok(n) = cdc.read(&mut buf)
-        {
-            unread.extend(&buf[..n]);
-        }
-        // First the close: the port is exclusive.
-        *port = None;
-        let deadline = Instant::now() + REOPEN;
-        *port = loop {
-            match open() {
-                Ok(p) => break Some(p),
-                Err(e) if Instant::now() >= deadline => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
+        save_output(cdc, unread);
+        reopen(port, open)?;
         std::thread::sleep(SETTLE);
     }
     result
+}
+
+/// Move what the firmware has printed to `unread`: closing `port` would discard it.
+fn save_output(port: &mut TTYPort, unread: &mut Vec<u8>) {
+    // In parts: the driver hands on what it holds only as the tty's queue empties. The
+    // limit is for firmware that never stops printing.
+    let end = Instant::now() + Duration::from_millis(50);
+    let mut buf = [0; 4096];
+    while Instant::now() < end
+        && let Ok(n) = port.read(&mut buf)
+    {
+        unread.extend(&buf[..n]);
+    }
+}
+
+/// Close `port`, then `open` it again.
+fn reopen(
+    port: &mut Option<TTYPort>,
+    mut open: impl FnMut() -> io::Result<TTYPort>,
+) -> io::Result<()> {
+    // First the close: the port is exclusive.
+    *port = None;
+    let deadline = Instant::now() + REOPEN;
+    *port = loop {
+        match open() {
+            Ok(p) => break Some(p),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    Ok(())
+}
+
+/// Write what a non-blocking `port` takes of `data` right now.
+fn write_now(port: &mut TTYPort, data: &[u8]) -> io::Result<usize> {
+    use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    // serialport waits this long for room.
+    port.set_timeout(Duration::ZERO)?;
+    let written = port.write(data);
+    port.set_timeout(READ_TIMEOUT)?;
+    match written {
+        Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => Ok(0),
+        r => r,
+    }
 }
 
 /// Write `data` to a non-blocking `port` and wait until the OS has passed it on. Gives up
@@ -513,6 +595,29 @@ mod tests {
         // A wait for the port would not see what is left to read.
         assert!(wait_fd(&port, &unread).is_none());
         assert_eq!(wait_fd(&port, b"").unwrap().as_raw_fd(), new);
+    }
+
+    #[test]
+    fn write_now_never_waits() {
+        use std::io::Read;
+        let (mut far, mut port) = pty();
+        let data: Vec<u8> = (0..LARGE).map(|i| (i % 251) as u8).collect();
+        let start = Instant::now();
+        let (mut sent, mut refused) = (0, 0);
+        // On Linux, a full pty may take a little more a moment later.
+        while refused < 100 {
+            let n = write_now(&mut port, &data[sent..]).unwrap();
+            sent += n;
+            refused += usize::from(n == 0);
+        }
+        assert!(sent < LARGE);
+        // With the timeout of a read, this would take 10 s.
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut got = vec![0; sent];
+        far.read_exact(&mut got).unwrap();
+        assert!(got == data[..sent]);
+        // A read of the port waits as before.
+        assert_eq!(port.timeout(), READ_TIMEOUT);
     }
 
     #[test]
