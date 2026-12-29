@@ -20,6 +20,7 @@ use crate::fake::{Behaviour, Fake, TIMING};
 
 mod board;
 mod flash;
+mod guard;
 mod leasing;
 mod port;
 mod serial;

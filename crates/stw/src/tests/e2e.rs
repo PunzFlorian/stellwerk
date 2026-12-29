@@ -19,6 +19,7 @@ use crate::names::tests::Home;
 use crate::tests::McpClient;
 
 mod client;
+mod guard;
 mod mcp_names;
 mod mcp_session;
 mod mcp_waiting;

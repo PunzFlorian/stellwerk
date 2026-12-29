@@ -368,7 +368,9 @@ fn running_operation_keeps_the_lease() {
     let (mut r, t0) = reg();
     let t = claim(&mut r, "one", ReadPolicy::Private, 1, t0);
     let after = t0 + MAX_TTL + secs(1);
+    assert!(!r.running(B));
     r.begin(B, &t, t0).unwrap();
+    assert!(r.running(B));
     assert_eq!(r.release(B, &t, t0), Err(LeaseError::Running));
     // Its time is up, but the operation still runs.
     assert_eq!(r.check(B, Some(&t), after), Ok(Duration::ZERO));
@@ -385,6 +387,7 @@ fn running_operation_keeps_the_lease() {
     );
     assert_eq!(busy_holder(two.unwrap_err()), "one");
     r.end(B, &t);
+    assert!(!r.running(B));
     assert_eq!(r.release(B, &t, after), Err(LeaseError::NotHeld));
     claim(&mut r, "two", ReadPolicy::Public, 2, after);
 }

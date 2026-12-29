@@ -113,6 +113,26 @@ pub enum WaitState {
     Passed,
 }
 
+/// Body of `POST /boards/{id}/guard`: for an operation on the virtual serial port that must
+/// not be interrupted, while the board is free or somebody else has a public lease. Until the
+/// guard ends, flash and reset fail with `guarded`, and nobody new gets the board.
+///
+/// The guard lasts as long as the connection, but at most 10 minutes: then the answer ends.
+/// Keep both directions open: shutting down the sending side ends the guard too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardRequest {
+    /// The program, and what it does; shown to those whom the guard refuses.
+    pub name: String,
+    pub purpose: String,
+}
+
+/// The first line of the answer, as JSON. Nothing follows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardResponse {
+    /// The lease on the board when the guard began.
+    pub lease: Option<LeaseInfo>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewRequest {
     pub ttl_secs: u64,

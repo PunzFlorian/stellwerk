@@ -19,7 +19,7 @@ use stellwerk_core::{LeaseError, MAX_TTL, ReadPolicy, Token};
 use stellwerk_proto as proto;
 use tokio::sync::oneshot;
 
-use crate::daemon::{Cmd, Event, Msg, Op, Shared};
+use crate::daemon::{Cmd, Event, GUARD_LIMIT, Guard, Msg, Op, Shared};
 use crate::error::{ApiError, lease_info};
 use crate::hw::IdfImage;
 
@@ -40,6 +40,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/boards/{id}/lease", post(claim).put(renew).delete(release))
         .route("/boards/{id}/line", post(wait_in_line))
         .route("/waits/{id}", get(wait_state))
+        .route("/boards/{id}/guard", post(guard))
         .route("/boards/{id}/flash", post(flash))
         .route("/boards/{id}/reset", post(reset))
         .route("/boards/{id}/serial", get(read_serial).post(write_serial))
@@ -117,15 +118,26 @@ fn new_token() -> ApiResult<Token> {
     Ok(Token::from_bytes(secret))
 }
 
-/// Why a client in line cannot have board `id` right now.
+/// One line, and no terminal escapes: clients print it as it is.
+fn one_line(s: &str) -> String {
+    s.replace(char::is_control, " ")
+}
+
+/// Why a client that is not next in line, or any during a guard, cannot have board `id`.
 fn taken(st: &crate::daemon::State, id: &str, now: Instant) -> ApiError {
-    match st.reg.check(id, None, now) {
-        Err(e) if e != LeaseError::NotHeld => not_ready(st, id, e),
-        _ => ApiError::line(),
+    let lease = match st.reg.check(id, None, now) {
+        Err(LeaseError::Busy(l)) => Some(l),
+        Err(LeaseError::NotHeld) | Ok(_) => None,
+        Err(e) => return not_ready(st, id, e),
+    };
+    match (st.guard(id, now), lease) {
+        (Some(guard), lease) => ApiError::busy_guarded(guard, lease.as_ref(), now),
+        (None, Some(l)) => LeaseError::Busy(l).into(),
+        (None, None) => ApiError::line(),
     }
 }
 
-/// Claim board `id` under `token`, unless someone else is next in line for it.
+/// Claim board `id` under `token`, unless it is guarded or someone else is next in line.
 fn try_claim(
     st: &mut crate::daemon::State,
     id: &str,
@@ -134,7 +146,7 @@ fn try_claim(
     now: Instant,
 ) -> ApiResult<proto::ClaimResponse> {
     let next = st.lines.get(id).and_then(|l| l.front());
-    if next.is_some_and(|t| t != token) {
+    if st.guard(id, now).is_some() || next.is_some_and(|t| t != token) {
         return Err(taken(st, id, now));
     }
     let read = match req.read {
@@ -145,9 +157,8 @@ fn try_claim(
         .reg
         .claim(
             id,
-            // One line each, and no terminal escapes: clients print them as they are.
-            req.holder.replace(char::is_control, " "),
-            req.purpose.replace(char::is_control, " "),
+            one_line(&req.holder),
+            one_line(&req.purpose),
             read,
             Duration::from_secs(req.ttl_secs),
             *token.as_bytes(),
@@ -325,6 +336,85 @@ impl Drop for Place {
             if st.reg.release(&self.id, &self.token, now).is_ok() {
                 st.lease_changed(&self.id, now);
             }
+        }
+    }
+}
+
+/// Guard a board for as long as the connection is open. See [`proto::GuardRequest`].
+async fn guard(
+    State(sh): Sh,
+    Path(id): Path<String>,
+    body: Result<Json<proto::GuardRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let token = new_token()?;
+    let lease = begin_guard(&sh, &id, &req, &token)?;
+    let open = OpenGuard { sh, id, token };
+    let mut line = serde_json::to_vec(&proto::GuardResponse { lease }).expect("plain data");
+    line.push(b'\n');
+    // The stream owns the guard, so a closed connection drops it.
+    let rest = stream::unfold(open, |open| async move {
+        let mut shutdown = open.sh.shutdown.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(GUARD_LIMIT) => {}
+            _ = shutdown.wait_for(|s| *s) => {}
+        }
+        None
+    });
+    let lines = stream::once(line).chain(rest).map(Ok::<_, Infallible>);
+    Ok(Response::new(Body::from_stream(lines)))
+}
+
+/// Returns the lease that the guard goes over.
+fn begin_guard(
+    sh: &Shared,
+    id: &str,
+    req: &proto::GuardRequest,
+    token: &Token,
+) -> ApiResult<Option<proto::LeaseInfo>> {
+    let mut st = sh.lock();
+    let now = Instant::now();
+    if *sh.shutdown.borrow() {
+        return Err(ApiError::shutting_down());
+    }
+    let lease = match st.reg.check(id, None, now) {
+        Err(LeaseError::Busy(l)) if l.read == ReadPolicy::Public => Some(l),
+        Err(LeaseError::NotHeld) | Ok(_) => None,
+        Err(e) => return Err(not_ready(&st, id, e)),
+    };
+    if st.reg.running(id) {
+        return Err(ApiError::operation_running());
+    }
+    if let Some(other) = st.guard(id, now) {
+        return Err(ApiError::busy_guarded(other, lease.as_ref(), now));
+    }
+    let guard = Guard {
+        token: token.clone(),
+        name: one_line(&req.name),
+        purpose: one_line(&req.purpose),
+        ends_at: now + GUARD_LIMIT,
+    };
+    st.guards.insert(id.to_owned(), guard);
+    Ok(lease.as_ref().map(lease_info))
+}
+
+/// The connection of a guard's program. The guard ends when this is dropped.
+struct OpenGuard {
+    sh: Arc<Shared>,
+    id: String,
+    token: Token,
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let mut st = self.sh.lock();
+        // Past its limit, another one can have taken its place.
+        if st
+            .guards
+            .get(&self.id)
+            .is_some_and(|g| g.token == self.token)
+        {
+            st.guards.remove(&self.id);
         }
     }
 }
