@@ -126,7 +126,9 @@ $XDG_RUNTIME_DIR/stellwerk.ports/3C:84:27:00:00:01  # Linux, default socket
 | during a flash or reset | nothing to read | thrown away |
 
 If the board takes no more input, the program has to wait; nothing is dropped. A message that is
-only half sent when a private lease, a flash or a reset begins or ends arrives cut.
+only half sent when a private lease, a flash or a reset begins or ends arrives cut. If the program
+has left and a `serial_write` then times out, what the board has not read of the program's input is
+lost too.
 
 **A public lease does not keep the program off the board.** Its input can disturb your work. If
 nothing else may talk to the board, claim it with `--private`; `stw monitor --private` does that

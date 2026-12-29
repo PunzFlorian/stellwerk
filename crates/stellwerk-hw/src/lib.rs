@@ -313,7 +313,12 @@ impl Esp32Board {
 
     /// Call before a [`restart`]: it can read out what the USB driver holds, but that is slow.
     fn before_restart(&mut self) -> io::Result<()> {
-        if self.sent { self.reopen() } else { Ok(()) }
+        if !self.sent {
+            return Ok(());
+        }
+        let cdc = self.cdc.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        save_output(cdc, &mut self.unread);
+        self.reopen()
     }
 }
 
@@ -422,19 +427,24 @@ fn write_or_reopen(
     let cdc = port.as_mut().ok_or(io::ErrorKind::NotConnected)?;
     let result = write_within(cdc, data, limit, stop);
     if matches!(&result, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
-        // In parts: the driver hands on what it holds only as the tty's queue empties. The
-        // limit is for firmware that never stops printing.
-        let end = Instant::now() + Duration::from_millis(50);
-        let mut buf = [0; 4096];
-        while Instant::now() < end
-            && let Ok(n) = cdc.read(&mut buf)
-        {
-            unread.extend(&buf[..n]);
-        }
+        save_output(cdc, unread);
         reopen(port, open)?;
         std::thread::sleep(SETTLE);
     }
     result
+}
+
+/// Move what the firmware has printed to `unread`: closing `port` would discard it.
+fn save_output(port: &mut TTYPort, unread: &mut Vec<u8>) {
+    // In parts: the driver hands on what it holds only as the tty's queue empties. The
+    // limit is for firmware that never stops printing.
+    let end = Instant::now() + Duration::from_millis(50);
+    let mut buf = [0; 4096];
+    while Instant::now() < end
+        && let Ok(n) = port.read(&mut buf)
+    {
+        unread.extend(&buf[..n]);
+    }
 }
 
 /// Close `port`, then `open` it again.

@@ -616,6 +616,9 @@ pub(crate) fn serve_board(
     }
 }
 
+/// Outer error: the hardware failed. Inner: refused, the board is fine.
+type OpResult = Result<Result<Option<String>, ApiError>, String>;
+
 /// Run one command. An `Err` is a hardware error: the caller drops the board.
 fn run(
     id: &str,
@@ -666,8 +669,7 @@ fn run(
     // Only a serial write can stop halfway. Without this, firmware that reads slowly
     // could hold the board past the lease for as long as it likes.
     let stop = || cmd.reply.is_closed() || Instant::now() >= expires_at;
-    // Outer error: the hardware failed. Inner: refused, the board is fine.
-    let result: Result<Result<Option<String>, ApiError>, String> = match &cmd.op {
+    let result: OpResult = match &cmd.op {
         Op::Flash(image) => without_input(port, || {
             caught(|| {
                 board.flash(image).map(|f| match f {
@@ -691,12 +693,19 @@ fn run(
                 p.read_rest();
                 all.append(&mut p.input);
             }
-            all.extend(data);
-            caught(|| match board.write(&all, &stop) {
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    Ok(Err(ApiError::write_timeout()))
+            caught(|| {
+                if !all.is_empty() {
+                    // Not with `write`: `discard_sent` covers only what `try_write` sent.
+                    let sent = board.try_write(&all)?;
+                    all.drain(..sent);
                 }
-                r => r.map(|()| Ok(None)),
+                all.extend(data);
+                match board.write(&all, &stop) {
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        Ok(Err(ApiError::write_timeout()))
+                    }
+                    r => r.map(|()| Ok(None)),
+                }
             })
             .map_err(|e| format!("serial write failed: {e}"))
         }
@@ -714,17 +723,25 @@ fn run(
 /// Run `op`, and throw away what the program on `port` writes meanwhile. Not only at the end:
 /// the program would wait halfway through a message, and send the rest of it to the firmware
 /// that runs then.
-fn without_input<T>(port: Option<&mut Port>, op: impl FnOnce() -> T) -> T {
+fn without_input(port: Option<&mut Port>, op: impl FnOnce() -> OpResult) -> OpResult {
     let Some(port) = port else { return op() };
     let done = AtomicBool::new(false);
     thread::scope(|s| {
-        let dropping = s.spawn(|| {
+        // `s.spawn` would panic instead, and the lease would never end.
+        let dropping = thread::Builder::new().spawn_scoped(s, || {
             while !done.load(Ordering::Acquire) {
                 port.drop_input();
                 thread::park_timeout(Duration::from_millis(10));
             }
             port.drop_input();
         });
+        let dropping = match dropping {
+            Ok(t) => t,
+            Err(e) => {
+                let why = format!("nothing done, cannot start a thread: {e}");
+                return Ok(Err(ApiError::hardware(why)));
+            }
+        };
         let result = op();
         done.store(true, Ordering::Release);
         dropping.thread().unpark();

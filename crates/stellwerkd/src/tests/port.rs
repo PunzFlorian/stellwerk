@@ -379,6 +379,42 @@ async fn last_input_of_a_program_that_left_arrives() {
     assert_eq!(d.fake.world().log, ["write last,mine"]);
 }
 
+/// It must go out as the program's input, which a private lease later discards.
+#[tokio::test]
+async fn last_input_before_a_socket_write_can_be_discarded() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    until("the link", || d.link().exists()).await;
+    let token = d.claim("public", 600).await;
+    d.fake.world().hang = true;
+    let mut port = open(&d.link(), 0);
+    port.write_all(&[b'x'; DRIVER]).unwrap();
+    d.hang().await;
+    port.write_all(b"last").unwrap();
+    drop(port);
+    // Time for the daemon to read it, and to see that the program left.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let mut w = d.fake.world();
+        (w.hold_image, w.bad_image) = (true, true);
+    }
+    // The daemon is busy with the files until the socket write waits too.
+    let write = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let go_on = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut w = d.fake.world();
+            w.driver.clear();
+            w.hold_image = false;
+        };
+        tokio::join!(d.write(&token, "mine"), go_on).0
+    };
+    let (_, written) = tokio::join!(d.flash(Some(&token)), write);
+    assert_eq!(written, "ok");
+    assert_eq!(d.fake.world().log, ["write mine"]);
+    assert_eq!(d.fake.world().driver, b"last");
+}
+
 /// Under each private lease the board sends only `S`. Some of it is still unread when the
 /// lease ends.
 #[tokio::test]
