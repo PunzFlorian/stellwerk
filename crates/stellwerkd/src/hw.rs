@@ -21,6 +21,12 @@ pub trait Board: Send {
     /// `TimedOut` means the firmware did not take all of it. By then the rest is discarded,
     /// except for up to 64 bytes on the board that the firmware may still read.
     fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()>;
+    /// Send what the serial port takes of `data` right now, without waiting.
+    fn try_write(&mut self, data: &[u8]) -> io::Result<usize>;
+    /// Discard what `try_write` sent and the firmware has not read, except for up to 64
+    /// bytes on the board. Takes about 0.1 s if something was sent since the last time.
+    /// `flash` and `reset` discard all of it.
+    fn discard_sent(&mut self) -> io::Result<()>;
     /// Drop serial input the OS has buffered but the daemon has not read yet.
     fn clear_input(&mut self) -> io::Result<()>;
     /// The serial port, to wait for output together with something else. None if a read
@@ -72,6 +78,14 @@ impl Board for Esp32Board {
 
     fn write(&mut self, data: &[u8], stop: &dyn Fn() -> bool) -> io::Result<()> {
         Esp32Board::write(self, data, stop)
+    }
+
+    fn try_write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Esp32Board::try_write(self, data)
+    }
+
+    fn discard_sent(&mut self) -> io::Result<()> {
+        Esp32Board::discard_sent(self)
     }
 
     fn clear_input(&mut self) -> io::Result<()> {

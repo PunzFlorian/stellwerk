@@ -79,6 +79,14 @@ impl ApiError {
         )
     }
 
+    pub fn port_in_use() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "port_in_use",
+            "a program is connected to the board's serial port; to send yourself, release the board and claim it as private",
+        )
+    }
+
     pub fn would_not_start(why: &str) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

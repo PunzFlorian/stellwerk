@@ -64,8 +64,25 @@ pub struct World {
     pub hold_reopen: bool,
     /// Commands that reached the board.
     pub started: u32,
+    /// The firmware does not read its serial input. The driver then holds what is sent.
+    pub hang: bool,
+    pub driver: Vec<u8>,
+    /// What the firmware has read of the input from the virtual port.
+    pub received: Vec<u8>,
     /// The next serial read panics.
     pub panic_read: bool,
+}
+
+/// What the fake USB driver holds at most.
+pub const DRIVER: usize = 3000;
+
+impl World {
+    /// The firmware reads its input, unless it hangs.
+    fn deliver(&mut self) {
+        if !self.hang {
+            self.received.append(&mut self.driver);
+        }
+    }
 }
 
 /// The fake [`Hw`]; clones share one [`World`].
@@ -156,6 +173,7 @@ impl Board for FakeBoard {
     }
 
     fn flash(&mut self, image: &IdfImage) -> Result<Flashed> {
+        self.0.world().driver.clear();
         self.0.begin(&|| false);
         let mut w = self.0.world();
         if std::mem::take(&mut w.fail_flash) {
@@ -183,6 +201,7 @@ impl Board for FakeBoard {
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.0.world().driver.clear();
         self.0.begin(&|| false);
         self.0.world().log.push("reset".into());
         Ok(())
@@ -190,6 +209,7 @@ impl Board for FakeBoard {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut w = self.0.world();
+        w.deliver();
         if std::mem::take(&mut w.panic_read) {
             panic!("fake read panic");
         }
@@ -219,6 +239,20 @@ impl Board for FakeBoard {
             return Err(io::ErrorKind::TimedOut.into());
         }
         w.log.push(format!("write {text}"));
+        Ok(())
+    }
+
+    fn try_write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut w = self.0.world();
+        w.deliver();
+        let n = data.len().min(DRIVER - w.driver.len());
+        w.driver.extend(&data[..n]);
+        w.deliver();
+        Ok(n)
+    }
+
+    fn discard_sent(&mut self) -> io::Result<()> {
+        self.0.world().driver.clear();
         Ok(())
     }
 

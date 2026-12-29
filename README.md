@@ -7,12 +7,13 @@
   Share ESP32-S3 boards between agents, scripts and people, without getting in each other's way.
 </p>
 
-Stellwerk gives agents and tools exclusive, time-limited access to connected ESP32-S3
-boards. A daemon holds the boards, and everyone works with them through it:
+Stellwerk gives agents and tools time-limited leases on connected ESP32-S3 boards: only the
+holder can flash, reset or release a board. A daemon holds the boards, and everyone works with them through it:
 
 - **Flash** an ESP-IDF build: bootloader, partition table and app
 - **Reset** a board, read its serial output live and send input to it
 - **Watch** the serial output of a board that someone else is using, unless their lease is private
+- **Keep a serial program connected** all the time, on a [virtual serial port](#virtual-serial-port)
 - **Work in parallel** on several boards, each with its own lease
 - **Connect agents** over MCP with `stw mcp`
 
@@ -99,6 +100,45 @@ several names, all work, and `stw` shows the one from the first included file. A
 different boards is an error; use the serial number, or give the board another name in your
 `config.toml`. If a name moves to another board, leases and places in line stay with the first.
 
+### Virtual serial port
+
+`stellwerkd` holds the real serial port. For a program that keeps a board's port open all the
+time, each attached board has a virtual one:
+
+```
+<socket path without .sock>.ports/<USB serial>
+$TMPDIR/stellwerk.ports/3C:84:27:00:00:01        # macOS, default socket
+$XDG_RUNTIME_DIR/stellwerk.ports/3C:84:27:00:00:01  # Linux, default socket
+```
+
+- **Give the program this path.** Virtual ports are not in the system's list of serial ports.
+  On macOS, also set baud rate 0: other rates fail with `Not a typewriter` in common serial
+  libraries. The rate has no effect.
+- **One program per port.** Several would each get only parts of the output. To only watch, use
+  `stw monitor`.
+- The port stays open during a flash or a reset. If the board is unplugged or detached, or the
+  daemon stops, the program sees a disconnect; later the same path works again.
+
+| Board | Program reads | Program writes |
+|---|---|---|
+| free, or under a public lease | yes | yes |
+| under a private lease | no | thrown away |
+| during a flash or reset | nothing to read | thrown away |
+
+If the board takes no more input, the program has to wait; nothing is dropped. A message that is
+only half sent when a private lease, a flash or a reset begins or ends arrives cut.
+
+**A public lease does not keep the program off the board.** Its input can disturb your work. If
+nothing else may talk to the board, claim it with `--private`; `stw monitor --private` does that
+too.
+
+While a program has the port open, `stw monitor` and `serial_write` cannot send under a public
+lease (`port_in_use`), also if the program only listens.
+
+To keep others from flashing or resetting a free board, for example while the program sends a
+firmware update, claim it as usual, without `--private`. The program can still write, and nobody
+else gets the board until you release it.
+
 ## Install
 
 Needs Rust 1.95 or newer. On Linux, install the udev headers and `pkg-config` first
@@ -125,7 +165,9 @@ most 10 minutes. `stw renew` extends it and never shortens it. `stw release` end
 While a lease is live, every other claim fails with
 `busy, held by <holder> (<purpose>, expires in <n>s)`. Others can still read the
 serial output with `stw monitor <board>`, unless the lease was taken with `--private`;
-then the message also says `private read`.
+then the message also says `private read`. A program on the
+[virtual serial port](#virtual-serial-port) can also send to the board during a lease, but not
+during a private one.
 Leases do not survive a daemon restart.
 
 With `stw claim --wait`, clients get a busy board in the order they asked for it. While
@@ -207,6 +249,9 @@ the next `stw reset` or `stw flash`.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
+
+`a program is connected to the board's serial port; to send yourself, release the board and claim it as private`:
+see [virtual serial port](#virtual-serial-port). `stw monitor` goes on showing the output.
 
 `nothing written, board restarted: the bootloader would start <x>, not the new app in <y>.`:
 flash the partition it names, or let the firmware switch to `<y>`. It says `may start` if

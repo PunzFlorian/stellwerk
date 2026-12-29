@@ -120,7 +120,12 @@ async fn relay(c: &Client, id: &str, token: Option<&str>) -> client::Result<()> 
     let input = async {
         while let Some(l) = lines.recv().await {
             match token {
-                Some(t) => c.write_serial(id, t, format!("{l}\n").into_bytes()).await?,
+                Some(t) => match c.write_serial(id, t, format!("{l}\n").into_bytes()).await {
+                    Err(Error::Api(b)) if b.code == "port_in_use" => {
+                        eprintln!("stw: input not sent: {}", b.message);
+                    }
+                    r => r?,
+                },
                 None => eprintln!("stw: read-only, no lease: input not sent"),
             }
         }

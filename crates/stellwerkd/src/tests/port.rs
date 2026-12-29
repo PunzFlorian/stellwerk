@@ -1,4 +1,4 @@
-//! The virtual port: what a program on it sees, and that it never holds up the board.
+//! The virtual port: what a program on it sees and sends, and that it never holds up the board.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -6,13 +6,14 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use rustix::termios::{LocalModes, ioctl_tiocexcl, tcgetattr};
 use stellwerk_core::{ReadPolicy, Token};
 
 use super::*;
+use crate::fake::DRIVER;
 use crate::hw::{Board, Flashed, IdfImage, Result};
 use crate::port::{Port, prepare_dir, set_link};
 
@@ -87,24 +88,295 @@ async fn expect(program: &mut File, want: &[u8]) {
     assert_eq!(got, want);
 }
 
-/// The program changes no setting of the port, as `cat` would not.
+/// The program changes no setting of the port, as `cat` would not. It keeps the port with a
+/// free board, under someone's public lease, and with people in line.
 #[tokio::test]
-async fn output_arrives_unchanged_and_input_is_thrown_away() {
+async fn bytes_pass_unchanged_both_ways() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     let mut program = d.program().await;
     let all: Vec<u8> = (0..=255).collect();
-    d.feed(&all);
-    expect(&mut program, &all).await;
+    let mut both = async || {
+        d.feed(&all);
+        expect(&mut program, &all).await;
+        program.write_all(&all).unwrap();
+        until("all input", || d.fake.world().received.len() >= 256).await;
+        assert_eq!(std::mem::take(&mut d.fake.world().received), all);
+    };
+    both().await;
+    d.claim("public", 600).await;
+    both().await;
+    let body = json!({"holder": "agent-2", "purpose": "p", "ttl_secs": 60});
+    let line = Request::post(format!("/boards/{B}/line"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let _waiting = d.app.clone().oneshot(line).await.unwrap();
+    assert!(!d.shared.lock().lines[B].is_empty());
+    both().await;
     // With echo, output would come back as the program's input.
     let modes = tcgetattr(&program).unwrap().local_modes;
     assert!(!modes.contains(LocalModes::ECHO));
+}
 
-    // Far more than a PTY holds, so this ends only if the daemon reads it.
-    let mut writer = open(&d.link(), 0);
-    let writing = std::thread::spawn(move || writer.write_all(&[b'x'; 100_000]));
-    until("the writes end", || writing.is_finished()).await;
-    writing.join().unwrap().unwrap();
-    assert_eq!(d.fake.world().log, [""; 0]);
+/// A program that writes numbered messages all the time, until it is dropped. Another one
+/// has to have the port open: on macOS, the first open would turn "\n" into "\r\n".
+struct Writer {
+    /// How many it has written.
+    count: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn new(d: &Daemon) -> Self {
+        let mut port = open(&d.link(), 0);
+        let (count, stop) = (Arc::<AtomicU32>::default(), Arc::<AtomicBool>::default());
+        let (n, end) = (count.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                let i = n.load(Ordering::Relaxed);
+                if port.write_all(format!("{i:08}\n").as_bytes()).is_err() {
+                    break;
+                }
+                n.store(i + 1, Ordering::Relaxed);
+            }
+        });
+        Self { count, stop }
+    }
+
+    fn count(&self) -> u32 {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Daemon {
+    /// The number of the first message that the firmware gets whole.
+    async fn first_message(&self) -> u32 {
+        let whole = || {
+            let w = self.fake.world();
+            let text = String::from_utf8(w.received.clone()).unwrap();
+            let (_cut, rest) = text.split_once('\n')?;
+            Some(rest.split_once('\n')?.0.parse().unwrap())
+        };
+        until("a message for the firmware", || whole().is_some()).await;
+        whole().unwrap()
+    }
+
+    async fn write(&self, token: &str, data: &str) -> String {
+        let req = Request::post(format!("/boards/{B}/serial"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(data.to_owned()))
+            .unwrap();
+        let answer = self.app.clone().oneshot(req).await.unwrap().into_body();
+        let body = axum::body::to_bytes(answer, usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        v["code"].as_str().unwrap_or("ok").to_owned()
+    }
+
+    /// Hang the firmware until nothing takes the program's input any more.
+    async fn hang(&self) {
+        self.fake.world().hang = true;
+        until("a full driver", || self.fake.world().driver.len() == DRIVER).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_from_before_or_during_a_private_lease_reaches_the_firmware() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    let _open = d.program().await;
+    let program = Writer::new(&d);
+    for _ in 0..5 {
+        d.hang().await;
+        let token = d.claim("private", 600).await;
+        // The holder's input goes through, after the old input is gone.
+        assert_eq!(d.write(&token, "mine").await, "ok");
+        {
+            let mut w = d.fake.world();
+            w.received.clear();
+            w.hang = false;
+        }
+        let before = program.count();
+        until("more messages", || program.count() > before + 1000).await;
+        assert_eq!(d.fake.world().received, b"");
+        let writes: Vec<_> = std::mem::take(&mut d.fake.world().log);
+        assert!(writes.contains(&"write mine".into()), "{writes:?}");
+        let before = program.count();
+        d.release(&token).await;
+        let first = d.first_message().await;
+        assert!(first >= before, "{first} is older than {before}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_from_before_or_during_a_flash_reaches_the_new_firmware() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    let _open = d.program().await;
+    let program = Writer::new(&d);
+    let token = d.claim("public", 600).await;
+    for op in ["flash", "reset", "flash", "reset"] {
+        d.hang().await;
+        let running = d.hold(op, &token).await;
+        {
+            let mut w = d.fake.world();
+            w.received.clear();
+            w.hang = false;
+        }
+        // The program does not wait meanwhile.
+        let before = program.count();
+        until("more messages", || program.count() > before + 1000).await;
+        let before = program.count();
+        d.fake.world().hold = false;
+        assert_eq!(running.await.unwrap(), StatusCode::NO_CONTENT);
+        let first = d.first_message().await;
+        assert!(first >= before, "{first} is older than {before}");
+    }
+}
+
+/// The program is halfway through a message when a flash or a private lease begins. The
+/// firmware may have the start of it, but never gets the rest in front of a later message.
+#[tokio::test]
+async fn cut_message_never_continues_later() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.program().await;
+    for private in [false, true] {
+        d.fake.world().hang = true;
+        let mut port = open(&d.link(), 0);
+        let mut again = port.try_clone().unwrap();
+        let writing = std::thread::spawn(move || port.write_all(&[b'x'; 100_000]));
+        d.hang().await;
+        let read = if private { "private" } else { "public" };
+        let token = d.claim(read, 600).await;
+        let running = d.hold("flash", &token).await;
+        until("the program goes on", || writing.is_finished()).await;
+        writing.join().unwrap().unwrap();
+        {
+            let mut w = d.fake.world();
+            w.received.clear();
+            w.hang = false;
+            w.hold = false;
+        }
+        assert_eq!(running.await.unwrap(), StatusCode::NO_CONTENT);
+        d.release(&token).await;
+        // The daemon drops what comes before it has seen the end of the lease.
+        until("a later message", || {
+            again.write_all(b"new").unwrap();
+            !d.fake.world().received.is_empty()
+        })
+        .await;
+        assert!(d.fake.world().received.starts_with(b"new"));
+    }
+}
+
+/// With a pause between two writes that is shorter than the wait for late input.
+#[tokio::test]
+async fn slow_steady_writer_holds_up_nothing() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    let mut program = d.program().await;
+    let stop = Arc::<AtomicBool>::default();
+    let end = stop.clone();
+    let writing = std::thread::spawn(move || {
+        while !end.load(Ordering::Relaxed) {
+            program.write_all(b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let start = Instant::now();
+    for _ in 0..5 {
+        let token = d.claim("private", 600).await;
+        d.reset_works(&token).await;
+        d.release(&token).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    writing.join().unwrap();
+}
+
+/// Nothing is lost, and a refused flash or serial write does not change that.
+#[tokio::test]
+async fn full_board_makes_the_program_wait() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    let _open = d.program().await;
+    let token = d.claim("public", 600).await;
+    let data: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+    let (mut port, all) = (open(&d.link(), 0), data.clone());
+    d.fake.world().hang = true;
+    let writing = std::thread::spawn(move || {
+        port.write_all(&all).unwrap();
+        port
+    });
+    d.hang().await;
+    // Reading all of it would take less.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!writing.is_finished());
+    for _ in 0..20 {
+        let hex = "00".repeat(16);
+        assert_eq!(d.flash(Some(&hex)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(d.write(&token, "mine").await, "port_in_use");
+    }
+    d.fake.world().hang = false;
+    until("all input", || d.fake.world().received.len() >= data.len()).await;
+    assert!(d.fake.world().received == data);
+    writing.join().unwrap();
+}
+
+#[tokio::test]
+async fn socket_writes_only_while_no_program_is_connected() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    assert_eq!(d.write(&token, "a").await, "ok");
+    let program = d.program().await;
+    let second = open(&d.link(), 0);
+    assert_eq!(d.write(&token, "b").await, "port_in_use");
+    drop(program);
+    assert_eq!(d.write(&token, "c").await, "port_in_use");
+    drop(second);
+    assert_eq!(d.write(&token, "d").await, "ok");
+
+    until("the link", || d.link().exists()).await;
+    let mut killed = std::process::Command::new("sleep")
+        .arg("1000")
+        .stdin(open(&d.link(), 0))
+        .spawn()
+        .unwrap();
+    assert_eq!(d.write(&token, "e").await, "port_in_use");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    // On a busy macOS, the port of a killed process closes a moment after the wait.
+    while d.write(&token, "f").await == "port_in_use" {}
+    assert_eq!(d.fake.world().log, ["write a", "write d", "write f"]);
+}
+
+/// As with `echo help > port`. If the board takes it only later, it still comes first.
+#[tokio::test]
+async fn last_input_of_a_program_that_left_arrives() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    for _ in 0..50 {
+        until("the link", || d.link().exists()).await;
+        let mut port = open(&d.link(), 0);
+        // Else macOS sends "\r\n", as with a real port.
+        port.write_all(b"help").unwrap();
+        drop(port);
+        until("the input", || d.fake.world().received == b"help").await;
+        d.fake.world().received.clear();
+    }
+    let token = d.claim("public", 600).await;
+    d.fake.world().hang = true;
+    let mut port = open(&d.link(), 0);
+    port.write_all(&[b'x'; DRIVER]).unwrap();
+    d.hang().await;
+    port.write_all(b"last,").unwrap();
+    drop(port);
+    // Time for the daemon to see that the program left.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.write(&token, "mine").await, "ok");
+    assert_eq!(d.fake.world().log, ["write last,mine"]);
 }
 
 /// Under each private lease the board sends only `S`. Some of it is still unread when the
@@ -425,6 +697,9 @@ struct Stream {
     reopened: Option<UnixStream>,
     /// Output from before that.
     unread: Vec<u8>,
+    /// Told when the write is cut off.
+    cut: mpsc::Sender<()>,
+    go: mpsc::Receiver<()>,
 }
 
 impl Board for Stream {
@@ -447,9 +722,17 @@ impl Board for Stream {
         })
     }
     fn write(&mut self, _: &[u8], _: &dyn Fn() -> bool) -> io::Result<()> {
+        self.cut.send(()).unwrap();
+        self.go.recv().unwrap();
         self.port = self.reopened.take().unwrap();
         self.unread = b"before".into();
         Err(io::ErrorKind::TimedOut.into())
+    }
+    fn try_write(&mut self, _: &[u8]) -> io::Result<usize> {
+        unreachable!()
+    }
+    fn discard_sent(&mut self) -> io::Result<()> {
+        Ok(())
     }
     fn clear_input(&mut self) -> io::Result<()> {
         Ok(())
@@ -474,10 +757,13 @@ async fn fast_output_arrives_complete_and_in_time() {
         near.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
     }
+    let ((cut, is_cut), (goes_on, go)) = (mpsc::channel(), mpsc::channel());
     let mut board = Stream {
         port: near,
         reopened: Some(near2),
         unread: Vec::new(),
+        cut,
+        go,
     };
     let (events, _events_rx) = mpsc::channel();
     let shared = Arc::new(Shared::new(events, dir.clone()));
@@ -496,8 +782,9 @@ async fn fast_output_arrives_complete_and_in_time() {
     // At 1 KB per timeout it would take 20 s.
     assert!(start.elapsed() < Duration::from_secs(8));
 
-    // A cut-off write reopens the real port. The program stays connected and gets the rest
-    // of the old output at once, also if the board is silent, and then the new output.
+    // A cut-off write reopens the real port. A program that came meanwhile gets the rest of
+    // the old output at once, also if the board is silent, and then the new output.
+    drop(program);
     let token = Token::from_bytes([1; 16]);
     {
         let (mut st, now) = (state.lock(), Instant::now());
@@ -511,6 +798,9 @@ async fn fast_output_arrives_complete_and_in_time() {
     let op = daemon::Op::Write(b"x".into());
     cmd.send(daemon::Msg::Cmd(daemon::Cmd { op, token, reply }))
         .unwrap();
+    is_cut.recv_timeout(DEADLINE).unwrap();
+    let mut program = open(&dir.join(B), libc::O_NONBLOCK);
+    goes_on.send(()).unwrap();
     assert_eq!(answer.await.unwrap().unwrap_err().code, "write_timeout");
     expect(&mut program, b"before").await;
     far2.write_all(b"after").unwrap();
