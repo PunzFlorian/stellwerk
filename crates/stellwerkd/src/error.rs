@@ -98,12 +98,15 @@ impl ApiError {
         )
     }
 
-    /// A flash or reset during `guard`.
+    /// A flash, reset or serial write during `guard`.
     pub fn guarded(guard: &Guard, now: Instant) -> Self {
         Self::new(
             StatusCode::CONFLICT,
             "guarded",
-            format!("flash and reset are blocked by {}", guard.describe(now)),
+            format!(
+                "flash, reset and serial input are blocked by {}",
+                guard.describe(now)
+            ),
         )
     }
 

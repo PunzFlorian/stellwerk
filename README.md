@@ -155,15 +155,16 @@ curl -N --unix-socket $TMPDIR/stellwerk.sock http://stellwerk/boards/$B/guard \
 The first line of the answer has the lease on the board at that moment, or `null`. If it is not the
 holder that the user agreed to, close the connection.
 
-- **Refused meanwhile:** flash and reset with `guarded`, new claims and `stw detach` with `busy`.
-  Both name the program. The holder keeps the lease and can read, renew and release.
+- **Refused meanwhile:** flash, reset and input from `stw monitor` or `serial_write` with
+  `guarded`, new claims and `stw detach` with `busy`. Both name the program. The holder keeps the
+  lease and can read, renew and release.
 - **It ends** when the connection closes, also after a crash, after 10 minutes at the latest, and
   when the daemon stops. It cannot be extended. Shutting down only the sending side of the
   connection ends it too.
 - **If the lease ends first,** the board stays guarded. People in line keep their places, and the
   next one gets the board after the guard.
-- **There is no guard** over a private lease or another guard (`busy`), or while a flash, a reset or
-  a serial write runs (`running`).
+- **There is no guard** over a private lease or another guard, or on a free board with people in
+  line (`busy`), or while a flash, a reset or a serial write runs (`running`).
 
 ## Install
 
@@ -276,7 +277,7 @@ the next `stw reset` or `stw flash`.
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
 
-`flash and reset are blocked by <name> (<purpose>), for at most <n> s`, or
+`flash, reset and serial input are blocked by <name> (<purpose>), for at most <n> s`, or
 `busy, guarded by <name> (<purpose>), for at most <n> s`: a program runs an operation on the
 board that must not be interrupted, see [guard](#guard). Your lease stays as it was. Try again
 when the operation has ended.

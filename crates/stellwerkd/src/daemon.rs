@@ -667,9 +667,7 @@ fn run(
         _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
         (_, Err(LeaseError::Absent)) => Err(ApiError::absent(id)),
         (_, Err(e)) => Err(e.into()),
-        (Op::Flash(_) | Op::Reset, Ok(_)) if let Some(guard) = st.guard(id, now) => {
-            Err(ApiError::guarded(guard, now))
-        }
+        (_, Ok(_)) if let Some(guard) = st.guard(id, now) => Err(ApiError::guarded(guard, now)),
         (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Err(ApiError::lease_expiring(left)),
         // Two writers would mix their input.
         (Op::Write(_), Ok(_))

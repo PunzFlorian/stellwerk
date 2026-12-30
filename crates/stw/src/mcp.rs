@@ -450,7 +450,9 @@ impl Server {
 
     /// Send text to a claimed board's serial input. Refused with code `port_in_use` under a
     /// public lease while a program is connected to the board's serial port; to send then,
-    /// call release_board, then claim_board with `private`.
+    /// call release_board, then claim_board with `private`. Refused with code `guarded` while
+    /// a program runs an operation on the board that must not be interrupted; your lease
+    /// stays, so try again later.
     #[tool]
     async fn serial_write(&self, Parameters(mut a): Parameters<Write>) -> ToolResult {
         a.board = self.serial(&a.board).await?;

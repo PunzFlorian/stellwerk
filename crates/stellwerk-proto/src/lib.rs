@@ -115,7 +115,8 @@ pub enum WaitState {
 
 /// Body of `POST /boards/{id}/guard`: for an operation on the virtual serial port that must
 /// not be interrupted, while the board is free or somebody else has a public lease. Until the
-/// guard ends, flash and reset fail with `guarded`, and nobody new gets the board.
+/// guard ends, flash, reset and serial input over this API fail with `guarded`, and nobody
+/// new gets the board. Refused with `busy` while the board is free and others wait in line.
 ///
 /// The guard lasts as long as the connection, but at most 10 minutes: then the answer ends.
 /// Keep both directions open: shutting down the sending side ends the guard too.

@@ -388,6 +388,11 @@ fn begin_guard(
     if let Some(other) = st.guard(id, now) {
         return Err(ApiError::busy_guarded(other, lease.as_ref(), now));
     }
+    // Free only until the next in line looks again. Without this, one guard after the other
+    // could keep the line waiting for good.
+    if lease.is_none() && st.lines.get(id).is_some_and(|l| !l.is_empty()) {
+        return Err(ApiError::line());
+    }
     let guard = Guard {
         token: token.clone(),
         name: one_line(&req.name),

@@ -8,7 +8,8 @@ use futures_lite::StreamExt;
 use super::*;
 
 const BUSY: &str = "busy, guarded by updater (firmware update), for at most 600 s";
-const GUARDED: &str = "flash and reset are blocked by updater (firmware update), for at most 600 s";
+const GUARDED: &str =
+    "flash, reset and serial input are blocked by updater (firmware update), for at most 600 s";
 
 impl Daemon {
     /// Begin a guard. Ok: the lease it goes over, and the open answer; dropping that closes
@@ -41,7 +42,7 @@ async fn guard(app: Router) -> Result<(Value, BodyDataStream), Value> {
 }
 
 #[tokio::test]
-async fn guard_refuses_flash_reset_claim_and_detach_but_the_lease_goes_on() {
+async fn guard_refuses_flash_reset_input_claim_and_detach_but_the_lease_goes_on() {
     let d = start(&[(B, 1, Behaviour::Ok)], true);
     d.wait_state(B, "attached").await;
     let token = d.claim("public", 60).await;
@@ -54,6 +55,11 @@ async fn guard_refuses_flash_reset_claim_and_detach_but_the_lease_goes_on() {
     let reset = format!("/boards/{B}/reset");
     let (_, v) = d.json(Method::POST, &reset, Some(&token), None).await;
     assert_eq!(v, json!({"code": "guarded", "message": GUARDED}));
+    // No program has the port open, so only the guard refuses this.
+    assert_eq!(
+        d.code(Method::POST, "serial", Some(&token)).await,
+        "guarded"
+    );
     // Who has no lease learns that first.
     assert_eq!(d.flash(Some(&"0".repeat(32))).await.1["code"], "not_held");
     let detach = format!("/boards/{B}/detach");
@@ -80,6 +86,10 @@ async fn guard_refuses_flash_reset_claim_and_detach_but_the_lease_goes_on() {
     drop(open);
     let token = d.claim("public", 600).await;
     d.reset_works(&token).await;
+    assert_eq!(
+        d.code(Method::POST, "serial", Some(&token)).await,
+        Value::Null
+    );
     assert_eq!(d.flash(Some(&token)).await.0, StatusCode::NO_CONTENT);
     d.release(&token).await;
     assert_eq!(d.code(Method::POST, "detach", None).await, Value::Null);
@@ -118,6 +128,25 @@ async fn guard_is_refused_when_it_cannot_protect() {
     assert_eq!(d.guard().await.unwrap_err()["code"], "detached");
     d.shared.shutdown.send_replace(true);
     assert_eq!(d.guard().await.unwrap_err()["code"], "shutting_down");
+}
+
+/// A program that begins the next guard at once does not get ahead of the line.
+#[tokio::test]
+async fn guard_on_a_free_board_leaves_the_turn_to_the_line() {
+    let d = start(&[(B, 1, Behaviour::Ok)], true);
+    d.wait_state(B, "attached").await;
+    let token = d.claim("public", 600).await;
+    let next = stellwerk_core::Token::from_bytes([1; 16]);
+    d.shared.lock().lines.insert(B.into(), [next].into());
+    // The board is not free, so this takes nobody's turn.
+    let open = d.guard().await.unwrap();
+    d.release(&token).await;
+    drop(open);
+    let line = "busy, others are waiting in line for it";
+    let e = d.guard().await.unwrap_err();
+    assert_eq!(e, json!({"code": "busy", "message": line}));
+    d.shared.lock().lines.clear();
+    let _open = d.guard().await.unwrap();
 }
 
 /// Neither one that has read its files when the guard begins, nor one behind it.
