@@ -121,7 +121,7 @@ async fn relay(c: &Client, id: &str, token: Option<&str>) -> client::Result<()> 
         while let Some(l) = lines.recv().await {
             match token {
                 Some(t) => match c.write_serial(id, t, format!("{l}\n").into_bytes()).await {
-                    Err(Error::Api(b)) if b.code == "port_in_use" => {
+                    Err(Error::Api(b)) if matches!(&*b.code, "port_in_use" | "guarded") => {
                         eprintln!("stw: input not sent: {}", b.message);
                     }
                     r => r?,

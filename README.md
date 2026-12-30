@@ -141,6 +141,31 @@ To keep others from flashing or resetting a free board, for example while the pr
 firmware update, claim it as usual, without `--private`. The program can still write, and nobody
 else gets the board until you release it.
 
+#### Guard
+
+If somebody else has the board, the program can protect such an operation with a guard, after its
+user has agreed. The guard lasts as long as this request to the daemon's socket stays open:
+
+```sh
+curl -N --unix-socket $TMPDIR/stellwerk.sock http://stellwerk/boards/$B/guard \
+  --json '{"name": "updater", "purpose": "firmware update"}'
+{"lease":{"holder":"claude (mcp 48213)","purpose":"test fix","read":"public","expires_in_secs":52}}
+```
+
+The first line of the answer has the lease on the board at that moment, or `null`. If it is not the
+holder that the user agreed to, close the connection.
+
+- **Refused meanwhile:** flash, reset and input from `stw monitor` or `serial_write` with
+  `guarded`, new claims and `stw detach` with `busy`. Both name the program. The holder keeps the
+  lease and can read, renew and release.
+- **It ends** when the connection closes, also after a crash, after 10 minutes at the latest, and
+  when the daemon stops. It cannot be extended. Shutting down only the sending side of the
+  connection ends it too.
+- **If the lease ends first,** the board stays guarded. People in line keep their places, and the
+  next one gets the board after the guard.
+- **There is no guard** over a private lease or another guard, or on a free board with people in
+  line (`busy`), or while a flash, a reset or a serial write runs (`running`).
+
 ## Install
 
 Needs Rust 1.95 or newer. On Linux, install the udev headers and `pkg-config` first
@@ -251,6 +276,11 @@ the next `stw reset` or `stw flash`.
 
 `lease expires in <n>s, renew first`: a flash needs at least 60 seconds left on the
 lease. Run `stw renew`.
+
+`flash, reset and serial input are blocked by <name> (<purpose>), for at most <n> s`, or
+`busy, guarded by <name> (<purpose>), for at most <n> s`: a program runs an operation on the
+board that must not be interrupted, see [guard](#guard). Your lease stays as it was. Try again
+when the operation has ended.
 
 `a program is connected to the board's serial port; to send yourself, release the board and claim it as private`:
 see [virtual serial port](#virtual-serial-port). `stw monitor` goes on showing the output.

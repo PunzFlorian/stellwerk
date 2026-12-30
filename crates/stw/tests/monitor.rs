@@ -33,8 +33,8 @@ struct World {
     line: bool,
     /// How many releases are still refused.
     refuse: u32,
-    /// How many serial writes are refused because a program has the port.
-    in_use: u32,
+    /// The next serial writes are refused, with these codes, the last one first.
+    refuse_input: Vec<&'static str>,
     /// The board's output so far.
     serial: Vec<u8>,
 }
@@ -85,11 +85,10 @@ async fn handle(world: Arc<Mutex<World>>, method: Method, uri: Uri, body: Bytes)
         }
         "POST serial" => {
             let mut w = world.lock().unwrap();
-            if w.in_use > 0 {
-                w.in_use -= 1;
+            if let Some(code) = w.refuse_input.pop() {
                 let e = proto::ErrorBody {
-                    code: "port_in_use".into(),
-                    message: "a program is connected".into(),
+                    code: code.into(),
+                    message: format!("refused as {code}"),
                     lease: None,
                 };
                 return (StatusCode::CONFLICT, Json(e)).into_response();
@@ -238,17 +237,17 @@ async fn many_piped_lines_are_answered() {
 #[tokio::test]
 async fn input_refused_for_a_program_on_the_port_does_not_end_it() {
     let world = World {
-        in_use: 1,
+        refuse_input: vec!["guarded", "port_in_use"],
         ..World::default()
     };
-    let mut m = start(world, "lost\nhelp\n").await;
+    let mut m = start(world, "lost\nlost\nhelp\n").await;
     let mut stdout = m.child.stdout.take().unwrap();
     let mut got = [0; 9];
     let read = tokio::time::timeout(DEADLINE, stdout.read_exact(&mut got)).await;
     read.expect("answer missing").unwrap();
     assert_eq!(&got, b"re: help\n");
-    let want = "stw: input not sent: a program is connected\n";
-    assert_eq!(m.stop("-TERM").await, want);
+    let want = ["port_in_use", "guarded"].map(|c| format!("stw: input not sent: refused as {c}\n"));
+    assert_eq!(m.stop("-TERM").await, want.concat());
 }
 
 #[tokio::test]

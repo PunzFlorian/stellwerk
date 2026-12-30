@@ -1,12 +1,14 @@
 //! API errors: an HTTP status plus the JSON body `{code, message, lease?}`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use stellwerk_core::{LeaseError, LeaseInfo, ReadPolicy};
 use stellwerk_proto as proto;
+
+use crate::daemon::Guard;
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -85,6 +87,39 @@ impl ApiError {
             "port_in_use",
             "a program is connected to the board's serial port; to send yourself, release the board and claim it as private",
         )
+    }
+
+    /// A guard cannot begin now.
+    pub fn operation_running() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "running",
+            "an operation (flash, reset or serial write) is running on this board, try again when it ends",
+        )
+    }
+
+    /// A flash, reset or serial write during `guard`.
+    pub fn guarded(guard: &Guard, now: Instant) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "guarded",
+            format!(
+                "flash, reset and serial input are blocked by {}",
+                guard.describe(now)
+            ),
+        )
+    }
+
+    /// A claim or detach during `guard`. `lease` is the live one, if there is one.
+    pub fn busy_guarded(guard: &Guard, lease: Option<&LeaseInfo>, now: Instant) -> Self {
+        Self {
+            lease: lease.map(lease_info),
+            ..Self::new(
+                StatusCode::CONFLICT,
+                "busy",
+                format!("busy, guarded by {}", guard.describe(now)),
+            )
+        }
     }
 
     pub fn would_not_start(why: &str) -> Self {

@@ -256,6 +256,12 @@ impl Registry {
         }
     }
 
+    /// Whether an operation runs on the board right now.
+    pub fn running(&self, id: &str) -> bool {
+        let lease = self.slots.get(id).and_then(|s| s.lease.as_ref());
+        lease.is_some_and(|l| l.running > 0)
+    }
+
     /// Gate for every mutating operation (flash, reset, serial write). Returns the time
     /// left on the caller's lease, zero if only a running operation keeps it live. A token that does not match is `NotHeld`, whoever
     /// holds the board now; `Busy` is only for a call without a token.

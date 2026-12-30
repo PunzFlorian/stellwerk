@@ -27,6 +27,9 @@ use crate::ring::Ring;
 /// A flash needs at least this much lease left when it starts.
 pub const FLASH_MIN_LEASE: Duration = Duration::from_secs(60);
 
+/// Longest a guard lasts. It cannot be extended.
+pub const GUARD_LIMIT: Duration = Duration::from_secs(600);
+
 pub type Reply = oneshot::Sender<Result<(), ApiError>>;
 
 pub struct Shared {
@@ -68,6 +71,26 @@ pub struct State {
     pub waits: HashMap<String, (String, Token)>,
     /// Leases granted to a waiting client that has not renewed yet, by board id.
     pub unconfirmed: HashMap<String, Token>,
+    /// By board id. Read it with [`State::guard`]: one whose time is up can still be here.
+    pub guards: HashMap<String, Guard>,
+}
+
+/// While it lasts, nobody can flash or reset the board, and nobody new gets it: a program on
+/// the virtual port runs an operation that must not be interrupted.
+pub struct Guard {
+    /// Tells it from a later guard on the same board.
+    pub token: Token,
+    pub name: String,
+    pub purpose: String,
+    pub ends_at: Instant,
+}
+
+impl Guard {
+    pub fn describe(&self, now: Instant) -> String {
+        let left = self.ends_at.saturating_duration_since(now);
+        let secs = left.as_millis().div_ceil(1000);
+        format!("{} ({}), for at most {secs} s", self.name, self.purpose)
+    }
 }
 
 pub struct Entry {
@@ -80,6 +103,10 @@ pub struct Entry {
 }
 
 impl State {
+    pub fn guard(&self, id: &str, now: Instant) -> Option<&Guard> {
+        self.guards.get(id).filter(|g| now < g.ends_at)
+    }
+
     /// The ring of board `id`, cleared if a private lease started or ended since it was
     /// last touched. Clearing here catches a private lease's passive expiry.
     pub fn ring(&mut self, id: &str, now: Instant) -> &mut Ring {
@@ -385,7 +412,12 @@ impl<H: Hw> Discovery<H> {
         let dev = self.devs.get_mut(id).ok_or_else(|| ApiError::absent(id))?;
         let old = {
             let mut st = self.shared.lock();
-            if let Some(lease) = st.reg.status(id, Instant::now()).and_then(|s| s.lease) {
+            let now = Instant::now();
+            let lease = st.reg.status(id, now).and_then(|s| s.lease);
+            if let Some(guard) = st.guard(id, now) {
+                return Err(ApiError::busy_guarded(guard, lease.as_ref(), now));
+            }
+            if let Some(lease) = lease {
                 return Err(LeaseError::Busy(lease).into());
             }
             // Free only until the next in line looks again.
@@ -635,6 +667,7 @@ fn run(
         _ if *shared.shutdown.borrow() => Err(ApiError::shutting_down()),
         (_, Err(LeaseError::Absent)) => Err(ApiError::absent(id)),
         (_, Err(e)) => Err(e.into()),
+        (_, Ok(_)) if let Some(guard) = st.guard(id, now) => Err(ApiError::guarded(guard, now)),
         (Op::Flash(_), Ok(left)) if left < FLASH_MIN_LEASE => Err(ApiError::lease_expiring(left)),
         // Two writers would mix their input.
         (Op::Write(_), Ok(_))

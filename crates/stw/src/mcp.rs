@@ -354,6 +354,8 @@ impl Server {
     /// the new output with serial_read from the returned serial_since. `note`, if there is
     /// one, says what happened to the board's choice of OTA slot. Refused with code
     /// `would_not_start`, with nothing written, if the bootloader would start another app.
+    /// Refused with code `guarded` while a program runs an operation on the board that must
+    /// not be interrupted; your lease stays, so try again later.
     #[tool(annotations(destructive_hint = true))]
     async fn flash(&self, Parameters(mut a): Parameters<Flash>) -> ToolResult {
         a.board = self.serial(&a.board).await?;
@@ -401,7 +403,8 @@ impl Server {
     }
 
     /// Reset a claimed board. Read its boot output with serial_read from the returned
-    /// serial_since.
+    /// serial_since. Refused with code `guarded` while a program runs an operation on the
+    /// board that must not be interrupted; your lease stays, so try again later.
     #[tool(annotations(destructive_hint = true))]
     async fn reset(&self, Parameters(mut a): Parameters<Board>) -> ToolResult {
         a.board = self.serial(&a.board).await?;
@@ -447,7 +450,9 @@ impl Server {
 
     /// Send text to a claimed board's serial input. Refused with code `port_in_use` under a
     /// public lease while a program is connected to the board's serial port; to send then,
-    /// call release_board, then claim_board with `private`.
+    /// call release_board, then claim_board with `private`. Refused with code `guarded` while
+    /// a program runs an operation on the board that must not be interrupted; your lease
+    /// stays, so try again later.
     #[tool]
     async fn serial_write(&self, Parameters(mut a): Parameters<Write>) -> ToolResult {
         a.board = self.serial(&a.board).await?;
