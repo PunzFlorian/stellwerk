@@ -32,6 +32,8 @@ jobs:
         run: |
           mkdir "$NAME"
           cp target/release/stw target/release/stellwerkd LICENSE-MIT LICENSE-APACHE "$NAME"
+          .github/third-party-licenses.sh ${{ matrix.target }} > "$NAME/LICENSES-THIRD-PARTY.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$NAME/LICENSES-RUST-STD.html"
           tar czf "$NAME.tar.gz" "$NAME"
           "$NAME/stw" --version
           "$NAME/stellwerkd" --version
