@@ -1,6 +1,6 @@
 //! stellwerkd: the only process holding OS claims on boards. Owns leases, serves the API.
 //!
-//! Usage: `stellwerkd [--attach auto|manual]`. The API listens on a Unix socket at
+//! Usage: `stellwerkd [--attach auto|manual | --version]`. The API listens on a Unix socket at
 //! `$STELLWERK_SOCKET`, else `$XDG_RUNTIME_DIR/stellwerk.sock` (Linux) or
 //! `$TMPDIR/stellwerk.sock` (macOS). The socket file stays after exit; the next start
 //! replaces it.
@@ -29,7 +29,11 @@ fn start() -> Result<()> {
     let auto = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["--attach", "auto"] => true,
         ["--attach", "manual"] => false,
-        _ => return Err("usage: stellwerkd [--attach auto|manual]".into()),
+        ["--version" | "-V"] => {
+            println!("stellwerkd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => return Err("usage: stellwerkd [--attach auto|manual | --version]".into()),
     };
     // The socket must never exist with wider permissions, not even between bind and chmod.
     // SAFETY: umask only sets the process file mode mask.

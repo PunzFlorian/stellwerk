@@ -168,6 +168,30 @@ holder that the user agreed to, close the connection.
 
 ## Install
 
+### From a release
+
+Pick your platform: `aarch64-apple-darwin` (macOS, Apple Silicon), `x86_64-apple-darwin`
+(macOS, Intel), `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`.
+
+```sh
+P=aarch64-apple-darwin
+U=https://github.com/PunzFlorian/stellwerk/releases/latest/download
+curl -fL -O $U/stellwerk-$P.tar.gz -O $U/SHA256SUMS
+shasum -a 256 --check --ignore-missing SHA256SUMS
+tar xzf stellwerk-$P.tar.gz
+sudo install -d /usr/local/bin
+sudo install stellwerk-$P/stw stellwerk-$P/stellwerkd /usr/local/bin
+```
+
+- **macOS**: the programs are not signed with an Apple developer certificate. Downloaded and
+  unpacked in a terminal, as above, they start normally. Downloaded with a browser and unpacked
+  in Finder, macOS blocks them. Check the sums, then run
+  `xattr -dr com.apple.quarantine stellwerk-$P` before `install`.
+- **Linux**: needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12) and `libudev.so.1`
+  (Debian/Ubuntu: `libudev1`), which every distribution with systemd has.
+
+### From source
+
 Needs Rust 1.95 or newer. On Linux, install the udev headers and `pkg-config` first
 (Debian/Ubuntu: `libudev-dev pkg-config`).
 

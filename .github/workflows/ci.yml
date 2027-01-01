@@ -31,6 +31,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Part of a release; fails if a library comes without a license text.
+      - run: .github/third-party-licenses.sh x86_64-unknown-linux-gnu > /dev/null
 
   # The minimum Rust version, as in Cargo.toml. No tests: users do not build those.
   msrv:

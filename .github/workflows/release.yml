@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          # The oldest runner, for the oldest glibc (2.35, also in README.md). GitHub removes
+          # it on 2027-04-17; ubuntu-24.04 has glibc 2.39.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version in Cargo.toml
+        run: grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      # With the Rust of the runner image.
+      - run: cargo build --release --locked -p stw -p stellwerkd
+      - name: Pack
+        env:
+          NAME: stellwerk-${{ matrix.target }}
+        run: |
+          mkdir "$NAME"
+          cp target/release/stw target/release/stellwerkd LICENSE-MIT LICENSE-APACHE "$NAME"
+          .github/third-party-licenses.sh ${{ matrix.target }} > "$NAME/LICENSES-THIRD-PARTY.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$NAME/LICENSES-RUST-STD.html"
+          tar czf "$NAME.tar.gz" "$NAME"
+          "$NAME/stw" --version
+          "$NAME/stellwerkd" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: stellwerk-*.tar.gz
+          if-no-files-found: error
+
+  # Only after every build.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum stellwerk-*.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes stellwerk-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
